@@ -111,6 +111,7 @@
   let errorMessage = $state<string | null>(null);
 
   const isBatch = $derived(queue.length > 1);
+  const toolchainReady = $derived(!isDesktopRuntime || Boolean(toolchain?.ready));
   const isUpdating = $derived(
     updateState?.phase === "downloading" || updateState?.phase === "installing",
   );
@@ -601,7 +602,7 @@
   }
 
   async function handlePickInputs(replaceAll = false) {
-    if (!isDesktopRuntime || probing || activeJobId || isUpdating) return;
+    if (!isDesktopRuntime || !toolchainReady || probing || activeJobId || isUpdating) return;
     errorMessage = null;
     probing = true;
     try {
@@ -617,7 +618,7 @@
   async function handleDrop(event: DragEvent) {
     event.preventDefault();
     dragging = false;
-    if (!isDesktopRuntime || probing || activeJobId || isUpdating) return;
+    if (!isDesktopRuntime || !toolchainReady || probing || activeJobId || isUpdating) return;
 
     const files = Array.from(event.dataTransfer?.files ?? []) as Array<File & { path?: string }>;
     if (files.length === 0) return;
@@ -854,7 +855,7 @@
   class="mx-auto flex min-h-screen w-full max-w-2xl flex-col gap-5 px-6 py-6"
   ondragover={(e) => {
     e.preventDefault();
-    if (probing || activeJobId || isUpdating) return;
+    if (!toolchainReady || probing || activeJobId || isUpdating) return;
     dragging = true;
   }}
   ondragleave={(e) => {
@@ -880,38 +881,28 @@
         <p class="text-muted-foreground text-xs">Convert HDR videos to SDR</p>
       </div>
     </div>
-
-    <div class="flex items-center gap-2">
-      {#if updateState && (updateState.phase === "available" || updateState.phase === "downloading" || updateState.phase === "installing")}
-        <div class="border-border bg-card flex items-center gap-2 rounded-lg border px-2.5 py-1">
-          <span class="text-foreground text-xs font-medium">
-            Update available{updateState.availableVersion
-              ? ` · v${updateState.availableVersion}`
-              : ""}
-          </span>
-          <Button
-            size="xs"
-            disabled={Boolean(activeJobId) || isUpdating}
-            onclick={handleStartUpdate}
-          >
-            <HugeiconsIcon icon={Download01Icon} size={12} />
-            {isUpdating ? "Updating..." : "Update"}
-          </Button>
-        </div>
-      {/if}
-
-      {#if toolchain && !toolchain.ready}
-        <Button
-          variant="outline"
-          disabled={installingToolchain || isUpdating}
-          onclick={handleInstallToolchain}
-        >
-          <HugeiconsIcon icon={Download01Icon} size={14} />
-          {installingToolchain ? "Installing..." : "Setup FFmpeg"}
-        </Button>
-      {/if}
-    </div>
   </header>
+
+  {#if updateState && (updateState.phase === "available" || updateState.phase === "downloading" || updateState.phase === "installing")}
+    <div
+      class="border-border bg-card flex items-center justify-between gap-3 rounded-lg border px-3.5 py-2.5"
+    >
+      <div class="min-w-0">
+        <p class="text-foreground text-xs font-medium">
+          Update available{updateState.availableVersion
+            ? ` · v${updateState.availableVersion}`
+            : ""}
+        </p>
+        <p class="text-muted-foreground text-xs">
+          A new version of PostKit is ready to install.
+        </p>
+      </div>
+      <Button disabled={Boolean(activeJobId) || isUpdating} onclick={handleStartUpdate}>
+        <HugeiconsIcon icon={Download01Icon} size={14} />
+        {isUpdating ? "Updating..." : "Update"}
+      </Button>
+    </div>
+  {/if}
 
   {#if !isDesktopRuntime}
     <div
@@ -925,7 +916,7 @@
     </div>
   {/if}
 
-  {#if installProgress}
+  {#if installProgress && toolchainReady}
     <div class="border-border bg-card rounded-lg border p-3.5">
       <div class="flex items-center justify-between text-xs">
         <span class="font-medium">{installProgress.message}</span>
@@ -944,8 +935,68 @@
     </div>
   {/if}
 
-  <!-- Source Video Selector / Batch Queue -->
-  {#if queue.length === 0}
+  <!-- FFmpeg Setup Gate / Source Video Selector / Batch Queue -->
+  {#if isDesktopRuntime && toolchain === null}
+    <div
+      class="border-border bg-card/50 flex flex-col items-center justify-center gap-3 rounded-lg border border-dashed px-6 py-12 text-center"
+    >
+      <div
+        class="border-border bg-background text-muted-foreground flex size-11 items-center justify-center rounded-full border"
+      >
+        <HugeiconsIcon icon={Download01Icon} size={20} />
+      </div>
+      <div class="space-y-1">
+        <p class="text-sm font-medium">Checking FFmpeg...</p>
+        <p class="text-muted-foreground text-xs">
+          Verifying local FFmpeg and hardware encoder support
+        </p>
+      </div>
+    </div>
+  {:else if isDesktopRuntime && toolchain && !toolchain.ready}
+    <div
+      class="border-border bg-card/50 flex flex-col items-center justify-center gap-4 rounded-lg border border-dashed px-6 py-12 text-center"
+    >
+      <div
+        class="border-border bg-background text-muted-foreground flex size-11 items-center justify-center rounded-full border"
+      >
+        <HugeiconsIcon icon={Download01Icon} size={20} />
+      </div>
+      <div class="space-y-1">
+        <p class="text-sm font-medium">FFmpeg setup required</p>
+        <p class="text-muted-foreground max-w-sm text-xs">
+          PostKit needs FFmpeg and FFprobe to inspect and convert HDR videos. Set them up once to
+          continue.
+        </p>
+      </div>
+      {#if installProgress}
+        <div class="border-border bg-background w-full max-w-sm rounded-lg border p-3 text-left">
+          <div class="flex items-center justify-between gap-2 text-xs">
+            <span class="truncate font-medium">{installProgress.message}</span>
+            {#if installProgress.percent !== undefined}
+              <span class="text-muted-foreground shrink-0 tabular-nums"
+                >{installProgress.percent}%</span
+              >
+            {/if}
+          </div>
+          {#if installProgress.percent !== undefined}
+            <div class="bg-secondary mt-2 h-1.5 w-full overflow-hidden rounded-full">
+              <div
+                class="bg-primary h-full transition-all duration-150"
+                style:width={`${installProgress.percent}%`}
+              ></div>
+            </div>
+          {/if}
+        </div>
+      {/if}
+      {#if toolchain.error && !errorMessage}
+        <p class="text-destructive max-w-sm text-xs">{toolchain.error}</p>
+      {/if}
+      <Button disabled={installingToolchain || isUpdating} onclick={handleInstallToolchain}>
+        <HugeiconsIcon icon={Download01Icon} size={14} />
+        {installingToolchain ? "Setting up FFmpeg..." : "Setup FFmpeg"}
+      </Button>
+    </div>
+  {:else if queue.length === 0}
     <button
       type="button"
       class="group flex cursor-pointer flex-col items-center justify-center gap-3 rounded-lg border border-dashed px-6 py-12 text-center transition-colors disabled:cursor-not-allowed {dragging

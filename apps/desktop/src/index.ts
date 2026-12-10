@@ -37,8 +37,9 @@ const {
   Updater,
   Utils,
 } = await import("electrobun/main");
+const { existsSync } = await import("node:fs");
 const { homedir } = await import("node:os");
-const { resolve } = await import("node:path");
+const { dirname, resolve } = await import("node:path");
 
 function normalizeNativePath(filePath: string): string {
   const trimmed = filePath.trim();
@@ -245,6 +246,119 @@ const buildConfig = BuildConfig.getSync();
 const windowUrl = buildConfig.isPackaged ? "views://main/index.html" : "http://localhost:5174";
 const MIN_WINDOW_WIDTH = 680;
 const MIN_WINDOW_HEIGHT = 680;
+const retainedWindowsIcons: unknown[] = [];
+
+function resolveWindowsIconPath(): string | null {
+  const candidates = [
+    resolve(dirname(process.execPath), "..", "Resources", "app.ico"),
+    resolve(process.cwd(), "..", "Resources", "app.ico"),
+    resolve(import.meta.dirname, "..", "assets", "icon.ico"),
+    resolve(process.cwd(), "assets", "icon.ico"),
+  ];
+  return candidates.find((candidate) => existsSync(candidate)) ?? null;
+}
+
+async function applyWindowsWindowIcon(windowPtr: unknown): Promise<void> {
+  if (process.platform !== "win32" || !windowPtr) return;
+  const iconPath = resolveWindowsIconPath();
+  if (!iconPath) return;
+
+  try {
+    const { dlopen, FFIType, ptr } = await import("bun:ffi");
+    const user32 = dlopen("user32.dll", {
+      GetSystemMetrics: {
+        args: [FFIType.i32],
+        returns: FFIType.i32,
+      },
+      LoadImageW: {
+        args: [FFIType.ptr, FFIType.ptr, FFIType.u32, FFIType.i32, FFIType.i32, FFIType.u32],
+        returns: FFIType.ptr,
+      },
+      SendMessageTimeoutW: {
+        args: [
+          FFIType.ptr,
+          FFIType.u32,
+          FFIType.u64,
+          FFIType.ptr,
+          FFIType.u32,
+          FFIType.u32,
+          FFIType.ptr,
+        ],
+        returns: FFIType.ptr,
+      },
+      SetClassLongPtrW: {
+        args: [FFIType.ptr, FFIType.i32, FFIType.ptr],
+        returns: FFIType.ptr,
+      },
+    });
+
+    const IMAGE_ICON = 1;
+    const LR_LOADFROMFILE = 0x0010;
+    const WM_SETICON = 0x0080;
+    const ICON_SMALL = 0;
+    const ICON_BIG = 1;
+    const SMTO_ABORTIFHUNG = 0x0002;
+    const GCLP_HICON = -14;
+    const GCLP_HICONSM = -34;
+
+    const pathBuf = Buffer.from(`${iconPath}\0`, "utf16le");
+    const pathPtr = ptr(pathBuf);
+    const bigWidth = user32.symbols.GetSystemMetrics(11) || 32;
+    const bigHeight = user32.symbols.GetSystemMetrics(12) || 32;
+    const smallWidth = user32.symbols.GetSystemMetrics(49) || 16;
+    const smallHeight = user32.symbols.GetSystemMetrics(50) || 16;
+
+    const hIconBig = user32.symbols.LoadImageW(
+      null,
+      pathPtr,
+      IMAGE_ICON,
+      bigWidth,
+      bigHeight,
+      LR_LOADFROMFILE,
+    );
+    const hIconSmall = user32.symbols.LoadImageW(
+      null,
+      pathPtr,
+      IMAGE_ICON,
+      smallWidth,
+      smallHeight,
+      LR_LOADFROMFILE,
+    );
+
+    const hwnd = windowPtr as Parameters<typeof user32.symbols.SendMessageTimeoutW>[0];
+    const resultBuf = new BigUint64Array(1);
+    const resultPtr = ptr(resultBuf);
+
+    if (hIconBig) {
+      retainedWindowsIcons.push(hIconBig);
+      user32.symbols.SetClassLongPtrW(hwnd, GCLP_HICON, hIconBig);
+      user32.symbols.SendMessageTimeoutW(
+        hwnd,
+        WM_SETICON,
+        ICON_BIG,
+        hIconBig,
+        SMTO_ABORTIFHUNG,
+        1000,
+        resultPtr,
+      );
+    }
+    if (hIconSmall) {
+      retainedWindowsIcons.push(hIconSmall);
+      user32.symbols.SetClassLongPtrW(hwnd, GCLP_HICONSM, hIconSmall);
+      user32.symbols.SendMessageTimeoutW(
+        hwnd,
+        WM_SETICON,
+        ICON_SMALL,
+        hIconSmall,
+        SMTO_ABORTIFHUNG,
+        1000,
+        resultPtr,
+      );
+    }
+  } catch {
+    // Ignore if user32 FFI is unavailable in a restricted environment.
+  }
+}
 
 const mainWindow = new BrowserWindow({
   title: "PostKit — HDR to SDR",
@@ -255,6 +369,8 @@ const mainWindow = new BrowserWindow({
   },
   rpc,
 });
+
+void applyWindowsWindowIcon(mainWindow.ptr);
 
 let lastClampAttempt: { width: number; height: number; at: number } | null = null;
 mainWindow.on("resize", (event) => {

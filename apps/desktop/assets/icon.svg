@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" fill="none">
+  <defs>
+    <linearGradient id="lbg8" x1="256" y1="24" x2="256" y2="488" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#fcfcfb"/>
+      <stop offset="100%" stop-color="#ecece9"/>
+    </linearGradient>
+  </defs>
+  <rect x="24" y="24" width="464" height="464" rx="108" fill="url(#lbg8)"/>
+  <rect x="24" y="24" width="464" height="464" rx="108" stroke="#000000" stroke-opacity="0.08" stroke-width="4"/>
+
+  <!-- Solid obsidian rounded box with crisp 4-point optical flare cutout -->
+  <rect x="120" y="120" width="272" height="272" rx="68" fill="#111113"/>
+  <path d="M256 156 C264 224 288 248 356 256 C288 264 264 288 256 356 C248 288 224 264 156 256 C224 248 248 224 256 156 Z" fill="#f7f7f5"/>
+</svg>

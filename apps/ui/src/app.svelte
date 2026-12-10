@@ -866,16 +866,19 @@
 >
   <!-- Header -->
   <header class="flex items-start justify-between gap-3">
-    <div>
-      <div class="flex items-center gap-2">
-        <h1 class="text-base font-semibold tracking-tight">PostKit</h1>
-        <span
-          class="border-border bg-secondary text-secondary-foreground rounded-md border px-1.5 py-0.5 text-[11px] font-medium"
-        >
-          HDR → SDR
-        </span>
+    <div class="flex items-center gap-2.5">
+      <img src="/favicon.svg" alt="PostKit logo" class="size-8 shrink-0" />
+      <div>
+        <div class="flex items-center gap-2">
+          <h1 class="text-base font-semibold tracking-tight">PostKit</h1>
+          <span
+            class="border-border bg-secondary text-secondary-foreground rounded-md border px-1.5 py-0.5 text-[11px] font-medium"
+          >
+            HDR → SDR
+          </span>
+        </div>
+        <p class="text-muted-foreground text-xs">Convert HDR videos to SDR</p>
       </div>
-      <p class="text-muted-foreground text-xs">Convert HDR videos to SDR</p>
     </div>
 
     <div class="flex items-center gap-2">

@@ -243,15 +243,43 @@ const rpc = BrowserView.defineRPC<PostkitRPCSchema>({
 
 const buildConfig = BuildConfig.getSync();
 const windowUrl = buildConfig.isPackaged ? "views://main/index.html" : "http://localhost:5174";
+const MIN_WINDOW_WIDTH = 680;
+const MIN_WINDOW_HEIGHT = 680;
 
 const mainWindow = new BrowserWindow({
   title: "PostKit — HDR to SDR",
   url: windowUrl,
   frame: {
-    width: 680,
+    width: MIN_WINDOW_WIDTH,
     height: 710,
   },
   rpc,
+});
+
+let lastClampAttempt: { width: number; height: number; at: number } | null = null;
+mainWindow.on("resize", (event) => {
+  const data = (event as { data?: { width?: number; height?: number } }).data;
+  const width = data?.width;
+  const height = data?.height;
+  if (typeof width !== "number" || typeof height !== "number") return;
+
+  const clampedWidth = Math.max(Math.round(width), MIN_WINDOW_WIDTH);
+  const clampedHeight = Math.max(Math.round(height), MIN_WINDOW_HEIGHT);
+  if (clampedWidth === Math.round(width) && clampedHeight === Math.round(height)) {
+    return;
+  }
+
+  const now = Date.now();
+  if (
+    lastClampAttempt &&
+    lastClampAttempt.width === clampedWidth &&
+    lastClampAttempt.height === clampedHeight &&
+    now - lastClampAttempt.at < 250
+  ) {
+    return;
+  }
+  lastClampAttempt = { width: clampedWidth, height: clampedHeight, at: now };
+  mainWindow.setSize(clampedWidth, clampedHeight);
 });
 
 mainWindow.on("close", () => {

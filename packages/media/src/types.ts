@@ -2,7 +2,14 @@ export type OutputFormat = "mp4" | "mkv" | "mov";
 
 export type VideoCodec = "h264" | "h265" | "prores";
 
-export type ToneMapAlgorithm = "bt.2390" | "hable" | "mobius" | "reinhard";
+export type ToneMapAlgorithm =
+  | "natural"
+  | "bt.2446a"
+  | "spline"
+  | "hable"
+  | "bt.2390"
+  | "mobius"
+  | "reinhard";
 
 export type QualityPreset = "lossless" | "high" | "balanced" | "low";
 

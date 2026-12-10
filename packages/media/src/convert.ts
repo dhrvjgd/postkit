@@ -1,4 +1,7 @@
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { mkdir, rename, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { basename, dirname, extname, join, resolve } from "node:path";
 
 import { Effect } from "effect";
@@ -121,18 +124,25 @@ const CODEC_PROFILES: Record<VideoCodec, CodecProfile> = {
   },
 };
 
-function buildSetParamsPrefix(media: MediaInfo): string | null {
-  if (!media.isHdr) return null;
+const SDR_DIFFUSE_WHITE_NITS = 203;
+const DEFAULT_HDR_PEAK_NITS = 1000;
+
+function buildSetParamsPrefix(media: MediaInfo, engine: ConversionEngine): string | null {
+  if (!media.isHdr && engine !== "zscale") return null;
+
+  const fallbackPrimaries = media.isHdr ? "bt2020" : "bt709";
+  const fallbackTransfer = media.isHdr ? "smpte2084" : "bt709";
+  const fallbackSpace = media.isHdr ? "bt2020nc" : "bt709";
 
   const parts: string[] = [];
   if (media.colorPrimaries === "unknown") {
-    parts.push("color_primaries=bt2020");
+    parts.push(`color_primaries=${fallbackPrimaries}`);
   }
   if (media.colorTransfer === "unknown") {
-    parts.push("color_trc=smpte2084");
+    parts.push(`color_trc=${fallbackTransfer}`);
   }
   if (media.colorSpace === "unknown") {
-    parts.push("colorspace=bt2020nc");
+    parts.push(`colorspace=${fallbackSpace}`);
   }
   return parts.length > 0 ? `setparams=${parts.join(":")}` : null;
 }
@@ -288,6 +298,129 @@ function buildHardwareEncoderPlan(
   }
 }
 
+type NaturalShaderMode = "hlg" | "pq" | "linear";
+
+const NATURAL_TONE_CURVE_GLSL = `float toneCurve(float x) {
+  const float k = 0.50;
+  x = 0.30 * pow(max(x, 0.0), 0.70);
+  return x <= k ? x : k + (1.0 - k) * (1.0 - exp(-(x - k) / (1.0 - k)));
+}`;
+
+/**
+ * Generates an mpv-compatible `//!HOOK LINEAR` GLSL shader matching WebGL reference
+ * HDR-to-SDR tone mapping: 1000-nit BT.2100 HLG OOTF (`hlg`) or SMPTE ST.2084 (`pq`)
+ * into 203-nit normalized BT.2020 light, uniform luminance compression via `toneCurve`,
+ * and hue-preserving scaling before `libplacebo` converts BT.2020 to BT.709 SDR.
+ */
+function buildNaturalHookSource(mode: NaturalShaderMode): string {
+  const decodeFn =
+    mode === "hlg"
+      ? `vec3 toNits(vec3 e) {
+  const float a = 0.17883277;
+  const float b = 0.28466892;
+  const float c = 0.55991073;
+  vec3 low = e * e / 3.0;
+  vec3 high = (exp((e - c) / a) + b) / 12.0;
+  vec3 scene = mix(low, high, step(0.5, e));
+  float y = dot(scene, vec3(0.2627, 0.6780, 0.0593));
+  return 1000.0 * pow(max(y, 1e-6), 0.2) * scene;
+}`
+      : mode === "pq"
+        ? `vec3 toNits(vec3 e) {
+  const float m1 = 2610.0 / 16384.0;
+  const float m2 = 2523.0 / 4096.0 * 128.0;
+  const float c1 = 3424.0 / 4096.0;
+  const float c2 = 2413.0 / 4096.0 * 32.0;
+  const float c3 = 2392.0 / 4096.0 * 32.0;
+  vec3 p = pow(max(e, 0.0), vec3(1.0 / m2));
+  return 10000.0 * pow(max(p - c1, 0.0) / (c2 - c3 * p), vec3(1.0 / m1));
+}`
+        : "";
+
+  const lightExpr =
+    mode === "linear"
+      ? `vec3 light = max(col.rgb, vec3(0.0));`
+      : `vec3 code = clamp(col.rgb, 0.0, 1.0);\n  vec3 light = toNits(code) / ${SDR_DIFFUSE_WHITE_NITS}.0;`;
+
+  return `//!HOOK LINEAR
+//!BIND HOOKED
+//!DESC PostKit Natural HDR-to-SDR (${mode})
+${decodeFn}
+${NATURAL_TONE_CURVE_GLSL}
+vec4 hook() {
+  vec4 col = HOOKED_tex(HOOKED_pos);
+  ${lightExpr}
+  float y = dot(light, vec3(0.2627, 0.6780, 0.0593));
+  light *= y > 0.0 ? toneCurve(y) / y : 0.0;
+  return vec4(light, col.a);
+}
+`;
+}
+
+const CPU_REINHARD_NATURAL_PARAM = 0.33;
+const CPU_REINHARD_NATURAL_MIN_PEAK = 20;
+
+const cachedNaturalShaderPaths = new Map<NaturalShaderMode, string>();
+
+function ensureNaturalToneMapShaderPath(mode: NaturalShaderMode): string {
+  const cached = cachedNaturalShaderPaths.get(mode);
+  if (cached && existsSync(cached)) {
+    return cached;
+  }
+
+  const hookSource = buildNaturalHookSource(mode);
+  const uid = typeof process.getuid === "function" ? String(process.getuid()) : "default";
+  const dir = join(tmpdir(), `postkit-shaders-${uid}`);
+  const hash = createHash("sha256").update(hookSource).digest("hex").slice(0, 12);
+  const shaderPath = join(dir, `natural-${mode}-${hash}.hook`);
+
+  mkdirSync(dir, { recursive: true });
+  let needsWrite = true;
+  if (existsSync(shaderPath)) {
+    try {
+      needsWrite = readFileSync(shaderPath, "utf8") !== hookSource;
+    } catch {
+      needsWrite = true;
+    }
+  }
+
+  if (needsWrite) {
+    try {
+      writeFileSync(shaderPath, hookSource, { encoding: "utf8", flag: "wx" });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") {
+        throw error;
+      }
+    }
+  }
+
+  cachedNaturalShaderPaths.set(mode, shaderPath);
+  return shaderPath;
+}
+
+/** Escape a file path for two-level FFmpeg filter option parsing (libavfilter -> AVOption). */
+export function escapeFfmpegFilterValue(value: string): string {
+  return value
+    .replace(/([:=\\' ])/g, "\\$1")
+    .replace(/([\\,[\];'])/g, "\\$1");
+}
+
+function resolveCpuToneMap(toneMap: ToneMapAlgorithm): "hable" | "mobius" | "reinhard" {
+  // FFmpeg's CPU tonemap filter only implements hable, mobius, reinhard, gamma, linear, clip.
+  switch (toneMap) {
+    case "natural":
+    case "reinhard":
+      return "reinhard";
+    case "mobius":
+      return "mobius";
+    case "bt.2446a":
+    case "spline":
+    case "bt.2390":
+    case "hable":
+      return "hable";
+  }
+}
+
 function buildFilterGraph(
   engine: ConversionEngine,
   media: MediaInfo,
@@ -295,25 +428,83 @@ function buildFilterGraph(
   targetPixFmt: string,
   filterSuffix?: string,
 ): string {
-  const prefix = buildSetParamsPrefix(media);
-  const stages: string[] = prefix ? [prefix] : [];
+  const isPqOrHlgTransfer =
+    media.hdrType === "pq" ||
+    media.hdrType === "hlg" ||
+    media.colorTransfer === "smpte2084" ||
+    media.colorTransfer === "arib-std-b67";
+  const isNaturalBypass =
+    engine === "libplacebo" &&
+    media.isHdr &&
+    toneMap === "natural" &&
+    media.dolbyVisionProfile !== 5 &&
+    isPqOrHlgTransfer;
 
-  if (engine === "libplacebo") {
+  const stages: string[] = [];
+  if (isNaturalBypass) {
+    // Pass raw [0,1] HLG/PQ code values straight into the hook without libplacebo
+    // applying its lower-gamma SDR HLG OOTF or DoVi 8.4 highlight trim.
+    const primaries =
+      media.colorPrimaries && media.colorPrimaries !== "unknown"
+        ? media.colorPrimaries
+        : "bt2020";
+    const space =
+      media.colorSpace && media.colorSpace !== "unknown" ? media.colorSpace : "bt2020nc";
     stages.push(
-      `libplacebo=tonemapping=${toneMap}:colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv:format=${targetPixFmt}`,
+      `setparams=color_primaries=${primaries}:color_trc=linear:colorspace=${space}`,
+      `sidedata=mode=delete`,
     );
   } else {
-    // FFmpeg's CPU tonemap filter does not implement bt.2390; map it to hable.
-    const cpuToneMap = toneMap === "bt.2390" ? "hable" : toneMap;
+    const prefix = buildSetParamsPrefix(media, engine);
+    if (prefix) stages.push(prefix);
+  }
+
+  if (engine === "libplacebo") {
+    if (!media.isHdr) {
+      stages.push(
+        `libplacebo=tonemapping=clip:gamut_mode=relative:colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv:format=${targetPixFmt}`,
+      );
+    } else if (toneMap === "natural") {
+      const mode: NaturalShaderMode = !isNaturalBypass
+        ? "linear"
+        : media.colorTransfer === "arib-std-b67" || media.hdrType === "hlg"
+          ? "hlg"
+          : "pq";
+      const shaderPath = escapeFfmpegFilterValue(ensureNaturalToneMapShaderPath(mode));
+      const doviOpt = isNaturalBypass ? ":apply_dolbyvision=0" : "";
+      stages.push(
+        `libplacebo=custom_shader_path=${shaderPath}:tonemapping=clip:peak_detect=0:contrast_recovery=0${doviOpt}:gamut_mode=clip:extra_opts=film_strength=0:colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv:format=${targetPixFmt}`,
+        `setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv`,
+      );
+    } else {
+      stages.push(
+        `libplacebo=tonemapping=${toneMap}:gamut_mode=clip:extra_opts=film_strength=0:colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv:format=${targetPixFmt}`,
+      );
+    }
+  } else if (!media.isHdr) {
+    // Normalize SDR inputs directly without running HDR tone-mapping compression.
+    stages.push(`zscale=p=bt709:t=bt709:m=bt709:r=tv`, `format=${targetPixFmt}`);
+  } else {
+    const cpuToneMap = resolveCpuToneMap(toneMap);
+    const peakNits = Math.max(300, media.hdrPeakNits ?? DEFAULT_HDR_PEAK_NITS);
+    const peakRatio = Number((peakNits / SDR_DIFFUSE_WHITE_NITS).toFixed(3));
+    const tonemapStage =
+      toneMap === "natural"
+        ? `tonemap=tonemap=reinhard:param=${CPU_REINHARD_NATURAL_PARAM}:desat=0:peak=${Math.max(CPU_REINHARD_NATURAL_MIN_PEAK, peakRatio)}`
+        : `tonemap=tonemap=${cpuToneMap}:desat=0:peak=${peakRatio}`;
     stages.push(
-      `zscale=t=linear:npl=100`,
+      `zscale=t=linear:npl=${SDR_DIFFUSE_WHITE_NITS}`,
       `format=gbrpf32le`,
       `zscale=p=bt709`,
-      `tonemap=tonemap=${cpuToneMap}:desat=0`,
+      tonemapStage,
       `zscale=t=bt709:m=bt709:r=tv`,
       `format=${targetPixFmt}`,
     );
   }
+
+  // Strip HDR/Dolby Vision/mastering side data after tone mapping so SDR outputs
+  // are never flagged as HDR by players or downstream probes.
+  stages.push("sidedata=mode=delete");
 
   if (filterSuffix) {
     stages.push(filterSuffix);

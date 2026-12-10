@@ -71,10 +71,13 @@
   };
 
   const TONEMAP_LABELS: Record<ToneMapAlgorithm, string> = {
-    "bt.2390": "Accurate · Standard (BT.2390)",
-    hable: "Cinematic · Filmic (Hable)",
-    mobius: "Natural · Smooth (Mobius)",
-    reinhard: "Bright · Classic (Reinhard)",
+    natural: "Natural · Accurate (Default)",
+    "bt.2446a": "ITU Standard · BT.2446a",
+    spline: "Adaptive · Spline",
+    hable: "Filmic · Hable",
+    "bt.2390": "Broadcast · Bright (BT.2390)",
+    mobius: "Smooth Knee · Mobius",
+    reinhard: "Classic · Reinhard",
   };
 
   const QUALITY_LABELS: Record<QualityPreset, string> = {
@@ -508,7 +511,7 @@
       : {
           format: "mp4",
           codec: "h264",
-          toneMap: "bt.2390",
+          toneMap: "natural",
           quality: "balanced",
           encoderPreference: "auto",
         };

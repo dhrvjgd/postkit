@@ -6,10 +6,12 @@ import { join } from "node:path";
 import { Cause, Effect, Exit, Fiber } from "effect";
 
 import {
+  buildConversionArgs,
   convertBatchHdrToSdr,
   convertHdrToSdr,
   type ConvertProgress,
   detectHardwareEncoders,
+  escapeFfmpegFilterValue,
   getToolchainStatus,
   probeVideo,
   probeVideos,
@@ -143,7 +145,7 @@ describe("@postkit/media", () => {
     expect(sdrInfo.colorPrimaries).toBe("bt709");
   });
 
-  test("converts HDR10 to SDR MP4 with bt709 tags and progress updates", async () => {
+  test("converts HDR10 to SDR MP4 with bt.2446a, bt709 tags, and progress updates", async () => {
     const outPath = join(workDir, "out_sdr.mp4");
     const updates: ConvertProgress[] = [];
 
@@ -154,7 +156,7 @@ describe("@postkit/media", () => {
           outputPath: outPath,
           format: "mp4",
           codec: "h264",
-          toneMap: "bt.2390",
+          toneMap: "bt.2446a",
           quality: "balanced",
         },
         (p) => updates.push(p),
@@ -218,7 +220,7 @@ describe("@postkit/media", () => {
           format: "mp4",
           codec: "h264",
           encoderPreference: hw.backend,
-          toneMap: "bt.2390",
+          toneMap: "bt.2446a",
           quality: "balanced",
         }).pipe(Effect.provide(ToolchainLive)),
       );
@@ -568,4 +570,523 @@ describe("@postkit/media", () => {
     expect(info.audioSampleRate).toBeGreaterThan(0);
     expect(info.hdrType).toBe("hlg");
   });
+
+  test("strips HDR10 mastering display and MaxCLL side data from SDR outputs", async () => {
+    const hdrMastered = join(workDir, "hdr10_mastered.mp4");
+    const sdrHevcOut = join(workDir, "hdr10_mastered_sdr_hevc.mp4");
+
+    await runFfmpeg([
+      "-f",
+      "lavfi",
+      "-i",
+      "testsrc2=size=320x180:rate=24:duration=0.25",
+      "-vf",
+      "format=yuv420p10le,setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc:range=tv",
+      "-c:v",
+      "libx265",
+      "-preset",
+      "ultrafast",
+      "-x265-params",
+      "crf=20:master-display=G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,50):max-cll=1000,500",
+      hdrMastered,
+    ]);
+
+    const probeFirstFrameSideData = async (filePath: string): Promise<string[]> => {
+      const proc = Bun.spawn(
+        [
+          "ffprobe",
+          "-v",
+          "quiet",
+          "-print_format",
+          "json",
+          "-show_streams",
+          "-show_frames",
+          "-read_intervals",
+          "%+#1",
+          "-select_streams",
+          "v:0",
+          filePath,
+        ],
+        { stdout: "pipe", stderr: "pipe", windowsHide: true },
+      );
+      const text = await new Response(proc.stdout).text();
+      expect(await proc.exited).toBe(0);
+      const parsed = JSON.parse(text) as {
+        streams?: Array<{ side_data_list?: Array<{ side_data_type?: string }> }>;
+        frames?: Array<{ side_data_list?: Array<{ side_data_type?: string }> }>;
+      };
+      const streamTypes = (parsed.streams?.[0]?.side_data_list ?? []).map(
+        (s) => s.side_data_type ?? "",
+      );
+      const frameTypes = (parsed.frames?.[0]?.side_data_list ?? []).map(
+        (s) => s.side_data_type ?? "",
+      );
+      return [...streamTypes, ...frameTypes];
+    };
+
+    const srcSideData = await probeFirstFrameSideData(hdrMastered);
+    expect(srcSideData.some((t) => t.toLowerCase().includes("mastering display"))).toBe(true);
+    expect(srcSideData.some((t) => t.toLowerCase().includes("content light"))).toBe(true);
+
+    await Effect.runPromise(
+      convertHdrToSdr({
+        inputPath: hdrMastered,
+        outputPath: sdrHevcOut,
+        format: "mp4",
+        codec: "h265",
+        encoderPreference: "cpu",
+        toneMap: "bt.2446a",
+        quality: "balanced",
+      }).pipe(Effect.provide(ToolchainLive)),
+    );
+
+    const outInfo = await Effect.runPromise(
+      probeVideo(sdrHevcOut).pipe(Effect.provide(ToolchainLive)),
+    );
+    expect(outInfo.isHdr).toBe(false);
+    expect(outInfo.hdrType).toBe("sdr");
+    expect(outInfo.hdrPeakNits).toBeNull();
+    expect(outInfo.colorPrimaries).toBe("bt709");
+    expect(outInfo.colorTransfer).toBe("bt709");
+
+    const outSideData = await probeFirstFrameSideData(sdrHevcOut);
+    expect(outSideData.some((t) => t.toLowerCase().includes("mastering display"))).toBe(false);
+    expect(outSideData.some((t) => t.toLowerCase().includes("content light"))).toBe(false);
+  }, 15_000);
+
+  test("calibrates HLG diffuse white accurately on both libplacebo and CPU zscale", async () => {
+    const hlgBars = join(workDir, "hlg_diffuse_and_peak.mp4");
+    const placeboOut = join(workDir, "hlg_placebo_bt2446a.mp4");
+    const splineOut = join(workDir, "hlg_placebo_spline.mp4");
+    const zscaleOut = join(workDir, "hlg_zscale.mp4");
+
+    // Left half: 75% HLG diffuse white (64 + 0.75 * 876 = 721, ~203 nits)
+    // Right half: 100% HLG peak highlight (940, 1000 nits)
+    await runFfmpeg([
+      "-f",
+      "lavfi",
+      "-i",
+      "color=c=black:s=160x90:r=24:d=0.2",
+      "-vf",
+      "format=yuv420p10le,geq=lum='if(lt(X\\,80)\\,721\\,940)':cb='512':cr='512',setparams=color_primaries=bt2020:color_trc=arib-std-b67:colorspace=bt2020nc:range=tv",
+      "-c:v",
+      "libx265",
+      "-preset",
+      "ultrafast",
+      "-crf",
+      "4",
+      "-color_primaries",
+      "bt2020",
+      "-color_trc",
+      "arib-std-b67",
+      "-colorspace",
+      "bt2020nc",
+      "-color_range",
+      "tv",
+      hlgBars,
+    ]);
+
+    const readDiffuseY = async (filePath: string): Promise<number> => {
+      const proc = Bun.spawn(
+        [
+          "ffmpeg",
+          "-v",
+          "error",
+          "-i",
+          filePath,
+          "-frames:v",
+          "1",
+          "-f",
+          "rawvideo",
+          "-pix_fmt",
+          "yuv420p",
+          "-",
+        ],
+        { stdout: "pipe", stderr: "pipe", windowsHide: true },
+      );
+      const buf = new Uint8Array(await new Response(proc.stdout).arrayBuffer());
+      expect(await proc.exited).toBe(0);
+      return buf[45 * 160 + 40]!;
+    };
+
+    const status = await Effect.runPromise(getToolchainStatus());
+    if (status.hasLibplacebo) {
+      await Effect.runPromise(
+        convertHdrToSdr({
+          inputPath: hlgBars,
+          outputPath: placeboOut,
+          format: "mp4",
+          codec: "h264",
+          encoderPreference: "cpu",
+          toneMap: "bt.2446a",
+          quality: "high",
+        }).pipe(Effect.provide(ToolchainLive)),
+      );
+      const bt2446aY = await readDiffuseY(placeboOut);
+      expect(bt2446aY).toBeGreaterThanOrEqual(140);
+      expect(bt2446aY).toBeLessThanOrEqual(175);
+
+      await Effect.runPromise(
+        convertHdrToSdr({
+          inputPath: hlgBars,
+          outputPath: splineOut,
+          format: "mp4",
+          codec: "h264",
+          encoderPreference: "cpu",
+          toneMap: "spline",
+          quality: "high",
+        }).pipe(Effect.provide(ToolchainLive)),
+      );
+      const splineY = await readDiffuseY(splineOut);
+      expect(splineY).toBeGreaterThanOrEqual(135);
+      expect(splineY).toBeLessThanOrEqual(175);
+    }
+
+    await Effect.runPromise(
+      convertHdrToSdr({
+        inputPath: hlgBars,
+        outputPath: zscaleOut,
+        format: "mp4",
+        codec: "h264",
+        encoderPreference: "cpu",
+        toneMap: "bt.2446a",
+        quality: "high",
+        preferLibplacebo: false,
+      }).pipe(Effect.provide(ToolchainLive)),
+    );
+    const zscaleY = await readDiffuseY(zscaleOut);
+    expect(zscaleY).toBeGreaterThanOrEqual(140);
+    expect(zscaleY).toBeLessThanOrEqual(175);
+  }, 15_000);
+
+  test("preserves white level when normalizing SDR inputs on CPU zscale path", async () => {
+    const whiteSdr = join(workDir, "white_sdr.mp4");
+    const normOut = join(workDir, "white_sdr_normalized.mp4");
+
+    await runFfmpeg([
+      "-f",
+      "lavfi",
+      "-i",
+      "color=c=white:s=160x90:r=24:d=0.2",
+      "-vf",
+      "format=yuv420p,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv",
+      "-c:v",
+      "libx264",
+      "-crf",
+      "1",
+      "-color_primaries",
+      "bt709",
+      "-color_trc",
+      "bt709",
+      "-colorspace",
+      "bt709",
+      "-color_range",
+      "tv",
+      whiteSdr,
+    ]);
+
+    const res = await Effect.runPromise(
+      convertHdrToSdr({
+        inputPath: whiteSdr,
+        outputPath: normOut,
+        format: "mp4",
+        codec: "h264",
+        encoderPreference: "cpu",
+        toneMap: "bt.2446a",
+        quality: "high",
+        preferLibplacebo: false,
+      }).pipe(Effect.provide(ToolchainLive)),
+    );
+    expect(res.engineUsed).toBe("zscale");
+
+    const proc = Bun.spawn(
+      [
+        "ffmpeg",
+        "-v",
+        "error",
+        "-i",
+        normOut,
+        "-frames:v",
+        "1",
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "yuv420p",
+        "-",
+      ],
+      { stdout: "pipe", stderr: "pipe", windowsHide: true },
+    );
+    const buf = new Uint8Array(await new Response(proc.stdout).arrayBuffer());
+    expect(await proc.exited).toBe(0);
+    expect(buf[45 * 160 + 80]).toBeGreaterThanOrEqual(230);
+  }, 15_000);
+
+  test("escapeFfmpegFilterValue escapes cross-platform paths and skips natural shader on SDR inputs", async () => {
+    const escaped = escapeFfmpegFilterValue(
+      "C:\\Users\\O'Brien\\AppData\\Local\\Temp\\hook,[1]=a;b.hook",
+    );
+    expect(escaped).toContain("C\\\\:");
+    expect(escaped).toContain("O\\\\\\'Brien");
+    expect(escaped).toContain("\\,");
+    expect(escaped).toContain("\\=a\\;b");
+
+    const [hdrMedia, sdrMedia] = await Effect.runPromise(
+      Effect.all([probeVideo(hdrInput), probeVideo(sdrInput)]).pipe(Effect.provide(ToolchainLive)),
+    );
+
+    const basePlan = {
+      encoderName: "libx264",
+      pixFmt: "yuv420p",
+      inputPrefixArgs: [],
+      videoArgs: ["-c:v", "libx264", "-crf", "20", "-pix_fmt", "yuv420p"],
+    };
+    const hdrArgs = buildConversionArgs(
+      {
+        inputPath: hdrInput,
+        outputPath: join(workDir, "dummy_hdr.mp4"),
+        format: "mp4",
+        codec: "h264",
+        toneMap: "natural",
+        quality: "balanced",
+        encoderPreference: "cpu",
+      },
+      hdrMedia,
+      "libplacebo",
+      basePlan,
+      join(workDir, "dummy_hdr.tmp.mp4"),
+    );
+    const hdrVf = hdrArgs[hdrArgs.indexOf("-vf") + 1] ?? "";
+    expect(hdrVf).toContain("custom_shader_path=");
+    expect(hdrVf).toContain("apply_dolbyvision=0");
+    expect(hdrVf).toContain("gamut_mode=clip");
+    expect(hdrVf).toContain("contrast_recovery=0");
+    expect(hdrVf).toContain("film_strength=0");
+    expect(hdrVf).toContain("sidedata=mode=delete");
+
+    const sdrArgs = buildConversionArgs(
+      {
+        inputPath: sdrInput,
+        outputPath: join(workDir, "dummy_sdr.mp4"),
+        format: "mp4",
+        codec: "h264",
+        toneMap: "natural",
+        quality: "balanced",
+        encoderPreference: "cpu",
+      },
+      sdrMedia,
+      "libplacebo",
+      basePlan,
+      join(workDir, "dummy_sdr.tmp.mp4"),
+    );
+    const sdrVf = sdrArgs[sdrArgs.indexOf("-vf") + 1] ?? "";
+    expect(sdrVf).not.toContain("custom_shader_path=");
+    expect(sdrVf).toContain("tonemapping=clip");
+  });
+
+  test("natural preset preserves 100-nit midtones and highlight headroom across PQ-1000 and PQ-4000", async () => {
+    const status = await Effect.runPromise(
+      getToolchainStatus().pipe(Effect.provide(ToolchainLive)),
+    );
+    const pqOetfCode10 = (nits: number) => {
+      const y = nits / 10000;
+      const m1 = 2610 / 16384;
+      const m2 = (2523 / 4096) * 128;
+      const c1 = 3424 / 4096;
+      const c2 = (2413 / 4096) * 32;
+      const c3 = (2392 / 4096) * 32;
+      const ym1 = y ** m1;
+      const pq = ((c1 + c2 * ym1) / (1 + c3 * ym1)) ** m2;
+      return Math.round(64 + 876 * pq);
+    };
+
+    const w = 192;
+    const h = 64;
+    const readLumaSamples = async (videoPath: string) => {
+      const proc = Bun.spawn(
+        [
+          "ffmpeg",
+          "-v",
+          "error",
+          "-i",
+          videoPath,
+          "-frames:v",
+          "1",
+          "-f",
+          "rawvideo",
+          "-pix_fmt",
+          "yuv420p",
+          "-",
+        ],
+        { stdout: "pipe", stderr: "pipe", windowsHide: true },
+      );
+      const buf = new Uint8Array(await new Response(proc.stdout).arrayBuffer());
+      expect(await proc.exited).toBe(0);
+      return {
+        y100: buf[32 * w + 32]!,
+        y203: buf[32 * w + 96]!,
+        ypeak: buf[32 * w + 160]!,
+      };
+    };
+
+    const engines: Array<{ label: string; preferLibplacebo: boolean }> = [
+      { label: "cpu", preferLibplacebo: false },
+    ];
+    if (status.hasLibplacebo) {
+      engines.unshift({ label: "gpu", preferLibplacebo: true });
+    }
+
+    for (const engine of engines) {
+      const results: Record<number, { y100: number; y203: number; ypeak: number }> = {};
+      for (const peakNits of [1000, 4000]) {
+        const srcPq = join(workDir, `natural_pq_${peakNits}_${engine.label}.mkv`);
+        const yPlane = new Uint16Array(w * h);
+        const zones = [100, 203, peakNits];
+        for (let row = 0; row < h; row++) {
+          for (let col = 0; col < w; col++) {
+            yPlane[row * w + col] = pqOetfCode10(zones[Math.floor(col / 64)]!);
+          }
+        }
+        const uvPlane = new Uint16Array((w / 2) * (h / 2)).fill(512);
+        const rawBuf = Buffer.concat([
+          Buffer.from(yPlane.buffer),
+          Buffer.from(uvPlane.buffer),
+          Buffer.from(uvPlane.buffer),
+        ]);
+        const gen = Bun.spawn(
+          [
+            "ffmpeg",
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "yuv420p10le",
+            "-s",
+            `${w}x${h}`,
+            "-color_primaries",
+            "bt2020",
+            "-color_trc",
+            "smpte2084",
+            "-colorspace",
+            "bt2020nc",
+            "-color_range",
+            "tv",
+            "-i",
+            "-",
+            "-c:v",
+            "libx265",
+            "-x265-params",
+            `lossless=1:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc:range=limited:max-cll=${peakNits},400:master-display=G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(${peakNits * 10000},50)`,
+            srcPq,
+          ],
+          { stdin: rawBuf, stdout: "ignore", stderr: "pipe", windowsHide: true },
+        );
+        expect(await gen.exited).toBe(0);
+
+        const outPath = join(workDir, `natural_pq_${peakNits}_${engine.label}_out.mp4`);
+        const res = await Effect.runPromise(
+          convertHdrToSdr({
+            inputPath: srcPq,
+            outputPath: outPath,
+            format: "mp4",
+            codec: "h264",
+            encoderPreference: "cpu",
+            toneMap: "natural",
+            quality: "high",
+            preferLibplacebo: engine.preferLibplacebo,
+          }).pipe(Effect.provide(ToolchainLive)),
+        );
+        expect(res.engineUsed).toBe(engine.preferLibplacebo ? "libplacebo" : "zscale");
+        const probed = await Effect.runPromise(
+          probeVideo(outPath).pipe(Effect.provide(ToolchainLive)),
+        );
+        expect(probed.isHdr).toBe(false);
+        expect(probed.colorTransfer).toBe("bt709");
+
+        const luma = await readLumaSamples(outPath);
+        expect(luma.y100).toBeGreaterThanOrEqual(110);
+        expect(luma.y100).toBeLessThanOrEqual(138);
+        expect(luma.y203).toBeGreaterThan(luma.y100);
+        expect(luma.ypeak).toBeGreaterThan(luma.y203);
+        expect(luma.ypeak).toBeLessThanOrEqual(236);
+        results[peakNits] = luma;
+      }
+
+      // Diffuse 100-nit and 203-nit levels must remain consistent across peak mastering metadata.
+      expect(Math.abs(results[1000]!.y100 - results[4000]!.y100)).toBeLessThanOrEqual(2);
+      expect(Math.abs(results[1000]!.y203 - results[4000]!.y203)).toBeLessThanOrEqual(2);
+    }
+  }, 25_000);
+
+  test("natural preset preserves warm highlight saturation without bleaching toward white", async () => {
+    const status = await Effect.runPromise(
+      getToolchainStatus().pipe(Effect.provide(ToolchainLive)),
+    );
+    const warmHdr = join(workDir, "warm_highlight_pq.mkv");
+    await runFfmpeg([
+      "-f",
+      "lavfi",
+      "-i",
+      "color=c=black:s=64x64:d=0.2",
+      "-vf",
+      "format=gbrpf32le,geq=r='2.664':g='2.024':b='0.994',setparams=color_primaries=bt709:color_trc=linear,zscale=p=bt2020:t=smpte2084:m=bt2020nc:r=tv:npl=203,format=yuv420p10le",
+      "-c:v",
+      "libx265",
+      "-x265-params",
+      "lossless=1:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc:range=limited",
+      warmHdr,
+    ]);
+
+    const engines: Array<{ label: string; preferLibplacebo: boolean }> = [
+      { label: "cpu", preferLibplacebo: false },
+    ];
+    if (status.hasLibplacebo) {
+      engines.unshift({ label: "gpu", preferLibplacebo: true });
+    }
+
+    for (const engine of engines) {
+      const outPath = join(workDir, `warm_highlight_${engine.label}.mp4`);
+      await Effect.runPromise(
+        convertHdrToSdr({
+          inputPath: warmHdr,
+          outputPath: outPath,
+          format: "mp4",
+          codec: "h264",
+          encoderPreference: "cpu",
+          toneMap: "natural",
+          quality: "high",
+          preferLibplacebo: engine.preferLibplacebo,
+        }).pipe(Effect.provide(ToolchainLive)),
+      );
+
+      const proc = Bun.spawn(
+        [
+          "ffmpeg",
+          "-v",
+          "error",
+          "-i",
+          outPath,
+          "-frames:v",
+          "1",
+          "-f",
+          "rawvideo",
+          "-pix_fmt",
+          "rgb24",
+          "-",
+        ],
+        { stdout: "pipe", stderr: "pipe", windowsHide: true },
+      );
+      const rgb = new Uint8Array(await new Response(proc.stdout).arrayBuffer());
+      expect(await proc.exited).toBe(0);
+      const center = (32 * 64 + 32) * 3;
+      const r = rgb[center]!;
+      const g = rgb[center + 1]!;
+      const b = rgb[center + 2]!;
+      expect(r).toBeGreaterThan(g);
+      expect(g).toBeGreaterThan(b);
+      // Both GPU (R-B ~94) and CPU (R-B ~68) preserve warm highlight chroma without bleaching.
+      expect(r - b).toBeGreaterThanOrEqual(65);
+    }
+  }, 15_000);
 });

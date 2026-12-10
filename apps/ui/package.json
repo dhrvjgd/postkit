@@ -1,0 +1,35 @@
+{
+  "name": "ui",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview",
+    "check": "svelte-check --tsconfig ./tsconfig.app.json && tsc -p tsconfig.node.json"
+  },
+  "dependencies": {
+    "@postkit/media": "workspace:*",
+    "mode-watcher": "^1.1.0"
+  },
+  "devDependencies": {
+    "@fontsource-variable/geist": "^5.3.1",
+    "@hugeicons/core-free-icons": "^4.4.0",
+    "@hugeicons/svelte": "^1.1.5",
+    "@internationalized/date": "^3.12.4",
+    "@sveltejs/vite-plugin-svelte": "catalog:",
+    "@tailwindcss/vite": "catalog:",
+    "@tsconfig/svelte": "^5.0.9",
+    "bits-ui": "^2.24.0",
+    "cn": "catalog:",
+    "shadcn-svelte": "catalog:",
+    "svelte": "catalog:",
+    "svelte-check": "catalog:",
+    "tailwind-variants": "^3.3.1",
+    "tailwindcss": "catalog:",
+    "tw-animate-css": "catalog:",
+    "typescript": "catalog:",
+    "vite": "catalog:"
+  }
+}

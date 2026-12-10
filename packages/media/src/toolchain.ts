@@ -1,0 +1,1113 @@
+import { chmod, copyFile, mkdir, mkdtemp, readdir, rename, rm, stat } from "node:fs/promises";
+import { cpus, homedir, tmpdir } from "node:os";
+import { basename, dirname, join } from "node:path";
+
+import { Context, Effect, Layer, Schedule } from "effect";
+
+import { ToolchainError } from "./errors.js";
+import type {
+  HardwareBackend,
+  HardwareEncoderInfo,
+  HardwareVendor,
+  InstallProgress,
+  ToolchainPaths,
+  ToolchainStatus,
+} from "./types.js";
+
+interface ArchiveSpec {
+  readonly url: string;
+  readonly archiveName: string;
+  readonly sha256?: string;
+  readonly expectedSize?: number;
+}
+
+const FFMPEG_MANIFEST: Record<string, readonly ArchiveSpec[]> = {
+  "linux-x64": [
+    {
+      url: "https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-12-09-12-43/ffmpeg-n9.1-16-gc287508b84-linux64-gpl-9.1.tar.xz",
+      archiveName: "ffmpeg-linux64.tar.xz",
+      sha256: "fdb4dd608bbd9acdc38015358ab09f7b8c1c2be04a28147027666157ce833b1c",
+    },
+  ],
+  "linux-arm64": [
+    {
+      url: "https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-12-09-12-43/ffmpeg-n9.1-16-gc287508b84-linuxarm64-gpl-9.1.tar.xz",
+      archiveName: "ffmpeg-linuxarm64.tar.xz",
+      sha256: "8bfab154568b27cd6896b950ffdb3bb44006c46a8c805ec9cab5d78515d196ca",
+    },
+  ],
+  "win32-x64": [
+    {
+      url: "https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-12-09-12-43/ffmpeg-n9.1-16-gc287508b84-win64-gpl-9.1.zip",
+      archiveName: "ffmpeg-win64.zip",
+      sha256: "7c2a9c855276c3db93c792d38c95bce352d602f7f9cdb321551b54cb2a11d5f3",
+    },
+  ],
+  "win32-arm64": [
+    {
+      url: "https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-12-09-12-43/ffmpeg-n9.1-16-gc287508b84-winarm64-gpl-9.1.zip",
+      archiveName: "ffmpeg-winarm64.zip",
+      sha256: "f10f31476a1e24ff56f0882c8283e3f2ba03bb1be69a54dc6b665fcac3955c2c",
+    },
+  ],
+  "darwin-x64": [
+    {
+      url: "https://evermeet.cx/ffmpeg/ffmpeg-9.1.zip",
+      archiveName: "ffmpeg-macos.zip",
+      expectedSize: 26555632,
+    },
+    {
+      url: "https://evermeet.cx/ffmpeg/ffprobe-9.1.zip",
+      archiveName: "ffprobe-macos.zip",
+      expectedSize: 26451133,
+    },
+  ],
+  "darwin-arm64": [
+    {
+      url: "https://evermeet.cx/ffmpeg/ffmpeg-9.1.zip",
+      archiveName: "ffmpeg-macos.zip",
+      expectedSize: 26555632,
+    },
+    {
+      url: "https://evermeet.cx/ffmpeg/ffprobe-9.1.zip",
+      archiveName: "ffprobe-macos.zip",
+      expectedSize: 26451133,
+    },
+  ],
+};
+
+function binaryName(base: "ffmpeg" | "ffprobe"): string {
+  return process.platform === "win32" ? `${base}.exe` : base;
+}
+
+/**
+ * Returns the managed binary directory, honoring `POSTKIT_BIN_DIR` for CI/CD caching.
+ */
+export function resolveManagedBinDir(): string {
+  const override = process.env["POSTKIT_BIN_DIR"]?.trim();
+  if (override) return override;
+
+  if (process.platform === "win32") {
+    const localAppData = process.env["LOCALAPPDATA"] || join(homedir(), "AppData", "Local");
+    return join(localAppData, "postkit", "bin");
+  }
+  if (process.platform === "darwin") {
+    return join(homedir(), "Library", "Application Support", "postkit", "bin");
+  }
+  const xdgData = process.env["XDG_DATA_HOME"] || join(homedir(), ".local", "share");
+  return join(xdgData, "postkit", "bin");
+}
+
+async function isRunnableBinary(filePath: string): Promise<boolean> {
+  try {
+    const info = await stat(filePath);
+    if (!info.isFile()) return false;
+    const proc = Bun.spawn([filePath, "-version"], {
+      stdout: "ignore",
+      stderr: "ignore",
+      windowsHide: true,
+    });
+    return (await proc.exited) === 0;
+  } catch {
+    return false;
+  }
+}
+
+async function findBinaryRecursive(dir: string, targetName: string): Promise<string | null> {
+  const entries = await readdir(dir, { withFileTypes: true });
+  for (const entry of entries) {
+    const fullPath = join(dir, entry.name);
+    if (entry.isFile() && entry.name === targetName) {
+      return fullPath;
+    }
+    if (entry.isDirectory()) {
+      const nested = await findBinaryRecursive(fullPath, targetName);
+      if (nested) return nested;
+    }
+  }
+  return null;
+}
+
+async function extractArchive(archivePath: string, destDir: string): Promise<void> {
+  if (process.platform === "win32" && !archivePath.endsWith(".tar.xz")) {
+    const systemTar = join(
+      process.env["SystemRoot"] || "C:\\Windows",
+      "System32",
+      "tar.exe",
+    );
+    try {
+      const tarProc = Bun.spawn([systemTar, "-xf", archivePath, "-C", destDir], {
+        stdout: "pipe",
+        stderr: "pipe",
+        windowsHide: true,
+      });
+      if ((await tarProc.exited) === 0) {
+        return;
+      }
+    } catch {
+      // Fall back to PowerShell .NET ZipFile extraction below.
+    }
+
+    const psScript = [
+      "$ErrorActionPreference = 'Stop'",
+      "Add-Type -AssemblyName System.IO.Compression.FileSystem",
+      `[System.IO.Compression.ZipFile]::ExtractToDirectory('${archivePath.replace(/'/g, "''")}', '${destDir.replace(/'/g, "''")}')`,
+    ].join("; ");
+    const encoded = Buffer.from(psScript, "utf16le").toString("base64");
+    const psProc = Bun.spawn(
+      ["powershell", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
+      { stdout: "pipe", stderr: "pipe", windowsHide: true },
+    );
+    const exitCode = await psProc.exited;
+    if (exitCode !== 0) {
+      const stderr = await new Response(psProc.stderr).text();
+      throw new ToolchainError({
+        reason: "extract-failed",
+        message: `Failed to extract ${basename(archivePath)}: ${stderr.trim() || `exit ${exitCode}`}`,
+      });
+    }
+    return;
+  }
+
+  let cmd: string[];
+  if (archivePath.endsWith(".tar.xz")) {
+    cmd = ["tar", "-xJf", archivePath, "-C", destDir];
+  } else if (Bun.which("unzip")) {
+    cmd = ["unzip", "-q", "-o", archivePath, "-d", destDir];
+  } else {
+    cmd = ["tar", "-xf", archivePath, "-C", destDir];
+  }
+
+  const proc = Bun.spawn(cmd, { stdout: "pipe", stderr: "pipe", windowsHide: true });
+  const exitCode = await proc.exited;
+  if (exitCode !== 0) {
+    const stderr = await new Response(proc.stderr).text();
+    throw new ToolchainError({
+      reason: "extract-failed",
+      message: `Failed to extract ${basename(archivePath)}: ${stderr.trim() || `exit ${exitCode}`}`,
+    });
+  }
+}
+
+async function downloadFileWithProgress(
+  spec: ArchiveSpec,
+  destPath: string,
+  onProgress?: (progress: InstallProgress) => void,
+): Promise<void> {
+  const headers: Record<string, string> = {
+    "User-Agent": "postkit-ffmpeg-installer",
+  };
+  const ghToken = process.env["GITHUB_TOKEN"]?.trim();
+  if (ghToken && spec.url.includes("github.com")) {
+    headers["Authorization"] = `Bearer ${ghToken}`;
+  }
+
+  const response = await fetch(spec.url, { headers, redirect: "follow" });
+  if (!response.ok || !response.body) {
+    throw new ToolchainError({
+      reason: "download-failed",
+      message: `Download failed (${response.status} ${response.statusText}) for ${spec.url}`,
+    });
+  }
+
+  const totalBytes = Number(response.headers.get("content-length")) || spec.expectedSize || 0;
+  const hasher = new Bun.CryptoHasher("sha256");
+  const writer = Bun.file(destPath).writer();
+  const reader = response.body.getReader();
+
+  let received = 0;
+  let lastReportPercent = -1;
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        hasher.update(value);
+        writer.write(value);
+        received += value.byteLength;
+        if (totalBytes > 0) {
+          const percent = Math.min(99, Math.round((received / totalBytes) * 100));
+          if (percent !== lastReportPercent) {
+            lastReportPercent = percent;
+            onProgress?.({
+              stage: "downloading",
+              message: `Downloading ${spec.archiveName} (${percent}%)`,
+              percent,
+            });
+          }
+        }
+      }
+    }
+    await writer.end();
+  } catch (cause) {
+    try {
+      await writer.end();
+    } catch {
+      // ignore cleanup close errors
+    }
+    throw new ToolchainError({
+      reason: "download-failed",
+      message: `Interrupted while downloading ${spec.archiveName}`,
+      cause,
+    });
+  }
+
+  onProgress?.({
+    stage: "verifying",
+    message: `Verifying ${spec.archiveName}...`,
+  });
+
+  if (spec.sha256) {
+    const actual = hasher.digest("hex");
+    if (actual !== spec.sha256) {
+      throw new ToolchainError({
+        reason: "checksum-mismatch",
+        message: `SHA-256 mismatch for ${spec.archiveName}: expected ${spec.sha256}, got ${actual}`,
+      });
+    }
+  } else if (spec.expectedSize && received !== spec.expectedSize) {
+    throw new ToolchainError({
+      reason: "checksum-mismatch",
+      message: `Size mismatch for ${spec.archiveName}: expected ${spec.expectedSize} bytes, got ${received}`,
+    });
+  }
+}
+
+const libplaceboCache = new Map<string, boolean>();
+const hwEncodersCache = new Map<string, HardwareEncoderInfo[]>();
+const gpuNameByVendorCache = new Map<string, string | null>();
+let inFlightStatus: Promise<ToolchainStatus> | null = null;
+
+interface DiskProbeCache {
+  readonly ffmpegPath: string;
+  readonly ffmpegMtimeMs: number;
+  readonly ffmpegSize: number;
+  readonly renderNodes: string[];
+  readonly hasLibplacebo: boolean;
+  readonly hardwareEncoders: HardwareEncoderInfo[];
+  readonly gpuName: string | null;
+}
+
+function resolveProbeCachePath(): string {
+  if (process.platform === "win32") {
+    const localAppData = process.env["LOCALAPPDATA"] || join(homedir(), "AppData", "Local");
+    return join(localAppData, "postkit", "Cache", "toolchain-probe.json");
+  }
+  if (process.platform === "darwin") {
+    return join(homedir(), "Library", "Caches", "postkit", "toolchain-probe.json");
+  }
+  const xdgCache = process.env["XDG_CACHE_HOME"] || join(homedir(), ".cache");
+  return join(xdgCache, "postkit", "toolchain-probe.json");
+}
+
+async function readDiskProbeCache(ffmpegPath: string): Promise<DiskProbeCache | null> {
+  if (process.env["POSTKIT_DISABLE_PROBE_CACHE"] === "1") return null;
+  try {
+    const [raw, binStat, renderNodes] = await Promise.all([
+      Bun.file(resolveProbeCachePath()).text(),
+      stat(ffmpegPath),
+      findVaapiRenderNodes(),
+    ]);
+    const parsed = JSON.parse(raw) as DiskProbeCache;
+    if (
+      parsed.ffmpegPath !== ffmpegPath ||
+      parsed.ffmpegMtimeMs !== binStat.mtimeMs ||
+      parsed.ffmpegSize !== binStat.size ||
+      JSON.stringify(parsed.renderNodes) !== JSON.stringify(renderNodes)
+    ) {
+      return null;
+    }
+    libplaceboCache.set(ffmpegPath, parsed.hasLibplacebo);
+    hwEncodersCache.set(ffmpegPath, parsed.hardwareEncoders);
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+async function writeDiskProbeCache(entry: {
+  ffmpegPath: string;
+  hasLibplacebo: boolean;
+  hardwareEncoders: HardwareEncoderInfo[];
+  gpuName: string | null;
+}): Promise<void> {
+  if (process.env["POSTKIT_DISABLE_PROBE_CACHE"] === "1") return;
+  try {
+    const cachePath = resolveProbeCachePath();
+    const [binStat, renderNodes] = await Promise.all([
+      stat(entry.ffmpegPath),
+      findVaapiRenderNodes(),
+      mkdir(dirname(cachePath), { recursive: true }),
+    ]);
+    const payload: DiskProbeCache = {
+      ffmpegPath: entry.ffmpegPath,
+      ffmpegMtimeMs: binStat.mtimeMs,
+      ffmpegSize: binStat.size,
+      renderNodes,
+      hasLibplacebo: entry.hasLibplacebo,
+      hardwareEncoders: entry.hardwareEncoders,
+      gpuName: entry.gpuName,
+    };
+    await Bun.write(cachePath, JSON.stringify(payload));
+  } catch {
+    // non-fatal cache write error
+  }
+}
+
+function cleanDeviceName(raw: string): string {
+  return raw
+    .replace(/\(R\)|\(TM\)|\(C\)/gi, "")
+    .replace(/^\d+(?:th|st|nd|rd)\s+Gen\s+/i, "")
+    .replace(/\bGeForce\s+/i, "")
+    .replace(/\s+Laptop GPU$/i, "")
+    .replace(/\s+CPU\s*@.*$/i, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+export function getCpuDisplayName(): string {
+  const raw = cpus()[0]?.model?.trim();
+  return raw ? cleanDeviceName(raw) : "CPU";
+}
+
+async function runCommandText(cmd: string[]): Promise<string | null> {
+  try {
+    const proc = Bun.spawn(cmd, {
+      stdout: "pipe",
+      stderr: "ignore",
+      windowsHide: true,
+    });
+    const [stdout, code] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
+    return code === 0 ? stdout.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+async function detectGpuNameForVendor(vendor: HardwareVendor | null): Promise<string | null> {
+  if (!vendor) return null;
+  const cacheKey = vendor;
+  if (gpuNameByVendorCache.has(cacheKey)) {
+    return gpuNameByVendorCache.get(cacheKey) ?? null;
+  }
+
+  let detected: string | null = null;
+
+  if (vendor === "NVIDIA") {
+    const smi = await runCommandText(["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"]);
+    const first = smi?.split(/\r?\n/)[0]?.trim();
+    if (first) detected = cleanDeviceName(first);
+  }
+
+  if (!detected && process.platform === "linux") {
+    const lspci = await runCommandText(["lspci"]);
+    if (lspci) {
+      const lines = lspci
+        .split(/\r?\n/)
+        .filter((l) => /VGA compatible controller|3D controller|Display controller/i.test(l));
+      const vendorRegex =
+        vendor === "NVIDIA"
+          ? /nvidia/i
+          : vendor === "Intel"
+            ? /intel/i
+            : vendor === "AMD"
+              ? /amd|ati|radeon/i
+              : null;
+      const target = (vendorRegex ? lines.find((l) => vendorRegex.test(l)) : lines[0]) ?? lines[0];
+      if (target) {
+        const bracketed = /\[([^\]]+)\]/.exec(target)?.[1];
+        if (bracketed) {
+          detected = cleanDeviceName(
+            vendor !== "GPU" && !bracketed.toLowerCase().includes(vendor.toLowerCase())
+              ? `${vendor} ${bracketed}`
+              : bracketed,
+          );
+        }
+      }
+    }
+  } else if (!detected && process.platform === "darwin") {
+    const profiler = await runCommandText(["system_profiler", "SPDisplaysDataType"]);
+    const match = profiler?.match(/Chipset Model:\s*(.+)/i)?.[1]?.trim();
+    if (match) detected = cleanDeviceName(match);
+  } else if (!detected && process.platform === "win32") {
+    const ps = await runCommandText([
+      "powershell",
+      "-NoProfile",
+      "-NonInteractive",
+      "-Command",
+      "(Get-CimInstance Win32_VideoController | Select-Object -ExpandProperty Name)",
+    ]);
+    const lines = (
+      ps
+        ?.split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter(Boolean) ?? []
+    ).filter((l) => !/microsoft basic display/i.test(l));
+    const vendorRegex =
+      vendor === "NVIDIA"
+        ? /nvidia/i
+        : vendor === "Intel"
+          ? /intel/i
+          : vendor === "AMD"
+            ? /amd|ati|radeon/i
+            : null;
+    const matched = (vendorRegex ? lines.find((l) => vendorRegex.test(l)) : undefined) ?? lines[0];
+    if (matched) detected = cleanDeviceName(matched);
+  }
+
+  gpuNameByVendorCache.set(cacheKey, detected);
+  return detected;
+}
+
+async function resolveVaapiVendor(renderNode: string): Promise<HardwareVendor> {
+  try {
+    const nodeName = basename(renderNode);
+    const vendorHex = (await Bun.file(`/sys/class/drm/${nodeName}/device/vendor`).text())
+      .trim()
+      .toLowerCase();
+    if (vendorHex === "0x8086") return "Intel";
+    if (vendorHex === "0x1002") return "AMD";
+    if (vendorHex === "0x10de") return "NVIDIA";
+  } catch {
+    // ignore sysfs read errors
+  }
+  return "GPU";
+}
+
+async function probeSingleEncoder(
+  ffmpegPath: string,
+  encoderName: string,
+  vaapiDevice?: string,
+): Promise<boolean> {
+  try {
+    const args = vaapiDevice
+      ? [
+          ffmpegPath,
+          "-v",
+          "error",
+          "-vaapi_device",
+          vaapiDevice,
+          "-f",
+          "lavfi",
+          "-i",
+          "color=c=black:s=256x256:d=0.04",
+          "-vf",
+          "format=nv12,hwupload",
+          "-c:v",
+          encoderName,
+          "-f",
+          "null",
+          "-",
+        ]
+      : [
+          ffmpegPath,
+          "-v",
+          "error",
+          "-f",
+          "lavfi",
+          "-i",
+          "color=c=black:s=256x256:d=0.04",
+          "-pix_fmt",
+          "yuv420p",
+          "-c:v",
+          encoderName,
+          "-f",
+          "null",
+          "-",
+        ];
+
+    const proc = Bun.spawn(args, {
+      stdout: "ignore",
+      stderr: "ignore",
+      windowsHide: true,
+    });
+    return (await proc.exited) === 0;
+  } catch {
+    return false;
+  }
+}
+
+async function listAvailableEncoders(ffmpegPath: string): Promise<Set<string>> {
+  try {
+    const proc = Bun.spawn([ffmpegPath, "-hide_banner", "-encoders"], {
+      stdout: "pipe",
+      stderr: "ignore",
+      windowsHide: true,
+    });
+    const [stdout, code] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
+    if (code !== 0) return new Set();
+    const names = new Set<string>();
+    for (const line of stdout.split(/\r?\n/)) {
+      const match = /^\s*V\S*\s+(\S+)/.exec(line);
+      if (match?.[1]) names.add(match[1]);
+    }
+    return names;
+  } catch {
+    return new Set();
+  }
+}
+
+async function findVaapiRenderNodes(): Promise<string[]> {
+  if (process.platform !== "linux") return [];
+  try {
+    const entries = await readdir("/dev/dri");
+    return entries
+      .filter((name) => name.startsWith("renderD"))
+      .sort()
+      .map((name) => join("/dev/dri", name));
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Probes all working GPU hardware video encoder backends (NVENC, VideoToolbox, QSV, VAAPI, AMF)
+ * on the current host, deduplicating by vendor and caching per `ffmpegPath`.
+ */
+export const detectHardwareEncoders = (ffmpegPath: string): Effect.Effect<HardwareEncoderInfo[]> =>
+  Effect.promise(async () => {
+    const cached = hwEncodersCache.get(ffmpegPath);
+    if (cached !== undefined) return cached;
+
+    const available = await listAvailableEncoders(ffmpegPath);
+    const backends: readonly {
+      readonly backend: HardwareBackend;
+      readonly vendor?: HardwareVendor;
+      readonly h264: string;
+      readonly h265: string;
+      readonly platforms: readonly NodeJS.Platform[];
+    }[] = [
+      {
+        backend: "nvenc",
+        vendor: "NVIDIA",
+        h264: "h264_nvenc",
+        h265: "hevc_nvenc",
+        platforms: ["linux", "win32"],
+      },
+      {
+        backend: "videotoolbox",
+        vendor: "Apple",
+        h264: "h264_videotoolbox",
+        h265: "hevc_videotoolbox",
+        platforms: ["darwin"],
+      },
+      {
+        backend: "qsv",
+        vendor: "Intel",
+        h264: "h264_qsv",
+        h265: "hevc_qsv",
+        platforms: ["linux", "win32"],
+      },
+      {
+        backend: "vaapi",
+        h264: "h264_vaapi",
+        h265: "hevc_vaapi",
+        platforms: ["linux"],
+      },
+      {
+        backend: "amf",
+        vendor: "AMD",
+        h264: "h264_amf",
+        h265: "hevc_amf",
+        platforms: ["linux", "win32"],
+      },
+    ];
+
+    const renderNodes = await findVaapiRenderNodes();
+    const probeJobs: Array<Promise<HardwareEncoderInfo | null>> = [];
+
+    for (const candidate of backends) {
+      if (!candidate.platforms.includes(process.platform)) continue;
+      const has264 = available.has(candidate.h264);
+      const has265 = available.has(candidate.h265);
+      if (!has264 && !has265) continue;
+
+      if (candidate.backend === "vaapi") {
+        for (const node of renderNodes) {
+          probeJobs.push(
+            (async () => {
+              const vendor = await resolveVaapiVendor(node);
+              const [ok264, ok265] = await Promise.all([
+                has264 ? probeSingleEncoder(ffmpegPath, candidate.h264, node) : false,
+                has265 ? probeSingleEncoder(ffmpegPath, candidate.h265, node) : false,
+              ]);
+              if (!ok264 && !ok265) return null;
+              return {
+                vendor,
+                backend: "vaapi" as const,
+                h264: ok264 ? candidate.h264 : null,
+                h265: ok265 ? candidate.h265 : null,
+                vaapiDevice: node,
+                gpuName: await detectGpuNameForVendor(vendor),
+              };
+            })(),
+          );
+        }
+        continue;
+      }
+
+      const vendor = candidate.vendor ?? "GPU";
+      probeJobs.push(
+        (async () => {
+          const [ok264, ok265] = await Promise.all([
+            has264 ? probeSingleEncoder(ffmpegPath, candidate.h264) : false,
+            has265 ? probeSingleEncoder(ffmpegPath, candidate.h265) : false,
+          ]);
+          if (!ok264 && !ok265) return null;
+          return {
+            vendor,
+            backend: candidate.backend,
+            h264: ok264 ? candidate.h264 : null,
+            h265: ok265 ? candidate.h265 : null,
+            gpuName: await detectGpuNameForVendor(vendor),
+          };
+        })(),
+      );
+    }
+
+    const rawResults = await Promise.all(probeJobs);
+    const detected: HardwareEncoderInfo[] = [];
+    const seenVendors = new Set<HardwareVendor>();
+    for (const info of rawResults) {
+      if (!info || seenVendors.has(info.vendor)) continue;
+      seenVendors.add(info.vendor);
+      detected.push(info);
+    }
+
+    hwEncodersCache.set(ffmpegPath, detected);
+    return detected;
+  });
+
+/**
+ * Probes whether `libplacebo` can initialize a Vulkan device on this host.
+ */
+export const checkLibplaceboSupport = (ffmpegPath: string): Effect.Effect<boolean> =>
+  Effect.promise(async () => {
+    const cached = libplaceboCache.get(ffmpegPath);
+    if (cached !== undefined) return cached;
+
+    try {
+      const proc = Bun.spawn(
+        [
+          ffmpegPath,
+          "-v",
+          "error",
+          "-f",
+          "lavfi",
+          "-i",
+          "color=c=black:s=16x16:d=0.04",
+          "-vf",
+          "libplacebo=format=yuv420p",
+          "-f",
+          "null",
+          "-",
+        ],
+        { stdout: "ignore", stderr: "ignore", windowsHide: true },
+      );
+      const ok = (await proc.exited) === 0;
+      libplaceboCache.set(ffmpegPath, ok);
+      return ok;
+    } catch {
+      libplaceboCache.set(ffmpegPath, false);
+      return false;
+    }
+  });
+
+/**
+ * Resolves existing `ffmpeg` and `ffprobe` binaries without downloading.
+ */
+export const resolveExistingToolchain = (): Effect.Effect<ToolchainPaths | null, ToolchainError> =>
+  Effect.gen(function* () {
+    const envFfmpeg = process.env["POSTKIT_FFMPEG_PATH"]?.trim();
+    const envFfprobe = process.env["POSTKIT_FFPROBE_PATH"]?.trim();
+
+    if (envFfmpeg || envFfprobe) {
+      const ffmpegPath = envFfmpeg ?? Bun.which("ffmpeg") ?? "";
+      const ffprobePath = envFfprobe ?? Bun.which("ffprobe") ?? "";
+      const [okFfmpeg, okFfprobe] = yield* Effect.promise(() =>
+        Promise.all([isRunnableBinary(ffmpegPath), isRunnableBinary(ffprobePath)]),
+      );
+      if (!okFfmpeg || !okFfprobe) {
+        return yield* new ToolchainError({
+          reason: "not-found",
+          message: `Configured POSTKIT_FFMPEG_PATH / POSTKIT_FFPROBE_PATH binaries are missing or invalid.`,
+        });
+      }
+      return { ffmpegPath, ffprobePath, source: "env" as const };
+    }
+
+    const managedDir = resolveManagedBinDir();
+    const managedFfmpeg = join(managedDir, binaryName("ffmpeg"));
+    const managedFfprobe = join(managedDir, binaryName("ffprobe"));
+    const [okManagedFfmpeg, okManagedFfprobe] = yield* Effect.promise(() =>
+      Promise.all([isRunnableBinary(managedFfmpeg), isRunnableBinary(managedFfprobe)]),
+    );
+    if (okManagedFfmpeg && okManagedFfprobe) {
+      return {
+        ffmpegPath: managedFfmpeg,
+        ffprobePath: managedFfprobe,
+        source: "managed" as const,
+      };
+    }
+
+    if (process.env["POSTKIT_FORCE_MANAGED_FFMPEG"] !== "1") {
+      const sysFfmpeg = Bun.which("ffmpeg");
+      const sysFfprobe = Bun.which("ffprobe");
+      if (sysFfmpeg && sysFfprobe) {
+        const [okSysFfmpeg, okSysFfprobe] = yield* Effect.promise(() =>
+          Promise.all([isRunnableBinary(sysFfmpeg), isRunnableBinary(sysFfprobe)]),
+        );
+        if (okSysFfmpeg && okSysFfprobe) {
+          return {
+            ffmpegPath: sysFfmpeg,
+            ffprobePath: sysFfprobe,
+            source: "path" as const,
+          };
+        }
+      }
+    }
+
+    return null;
+  });
+
+/**
+ * Downloads, verifies, and atomically installs `ffmpeg` and `ffprobe` into `resolveManagedBinDir()`.
+ */
+export const installToolchain = (
+  onProgress?: (progress: InstallProgress) => void,
+): Effect.Effect<ToolchainPaths, ToolchainError> =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const platformKey = `${process.platform}-${process.arch}`;
+      const specs = FFMPEG_MANIFEST[platformKey];
+      if (!specs) {
+        return yield* new ToolchainError({
+          reason: "unsupported-platform",
+          message: `No prebuilt FFmpeg manifest for platform ${platformKey}. Set POSTKIT_FFMPEG_PATH and POSTKIT_FFPROBE_PATH instead.`,
+        });
+      }
+
+      const workDir = yield* Effect.acquireRelease(
+        Effect.tryPromise({
+          try: () => mkdtemp(join(tmpdir(), "postkit-ffmpeg-")),
+          catch: (cause) =>
+            new ToolchainError({
+              reason: "extract-failed",
+              message: "Failed to create temporary installation directory",
+              cause,
+            }),
+        }),
+        (dir) =>
+          Effect.promise(() =>
+            rm(dir, {
+              recursive: true,
+              force: true,
+              maxRetries: 3,
+              retryDelay: 50,
+            }).catch(() => {}),
+          ),
+      );
+
+      const extractDir = join(workDir, "extracted");
+      yield* Effect.tryPromise({
+        try: () => mkdir(extractDir, { recursive: true }),
+        catch: (cause) =>
+          new ToolchainError({
+            reason: "extract-failed",
+            message: "Failed to create extraction directory",
+            cause,
+          }),
+      });
+
+      for (const spec of specs) {
+        const archivePath = join(workDir, spec.archiveName);
+        onProgress?.({
+          stage: "downloading",
+          message: `Downloading ${spec.archiveName}...`,
+          percent: 0,
+        });
+
+        yield* Effect.tryPromise({
+          try: () => downloadFileWithProgress(spec, archivePath, onProgress),
+          catch: (err) =>
+            err instanceof ToolchainError
+              ? err
+              : new ToolchainError({
+                  reason: "download-failed",
+                  message: String(err),
+                  cause: err,
+                }),
+        }).pipe(
+          Effect.retry({
+            schedule: Schedule.exponential("500 millis"),
+            times: 2,
+          }),
+        );
+
+        onProgress?.({
+          stage: "extracting",
+          message: `Extracting ${spec.archiveName}...`,
+        });
+
+        yield* Effect.tryPromise({
+          try: () => extractArchive(archivePath, extractDir),
+          catch: (err) =>
+            err instanceof ToolchainError
+              ? err
+              : new ToolchainError({
+                  reason: "extract-failed",
+                  message: String(err),
+                  cause: err,
+                }),
+        });
+      }
+
+      onProgress?.({
+        stage: "verifying-binaries",
+        message: "Verifying ffmpeg and ffprobe...",
+      });
+
+      const ffmpegBin = binaryName("ffmpeg");
+      const ffprobeBin = binaryName("ffprobe");
+      const [foundFfmpeg, foundFfprobe] = yield* Effect.tryPromise({
+        try: () =>
+          Promise.all([
+            findBinaryRecursive(extractDir, ffmpegBin),
+            findBinaryRecursive(extractDir, ffprobeBin),
+          ]),
+        catch: (cause) =>
+          new ToolchainError({
+            reason: "extract-failed",
+            message: "Failed scanning extracted archive",
+            cause,
+          }),
+      });
+
+      if (!foundFfmpeg || !foundFfprobe) {
+        return yield* new ToolchainError({
+          reason: "extract-failed",
+          message: "Downloaded archive did not contain both ffmpeg and ffprobe",
+        });
+      }
+
+      if (process.platform !== "win32") {
+        yield* Effect.tryPromise({
+          try: () => Promise.all([chmod(foundFfmpeg, 0o755), chmod(foundFfprobe, 0o755)]),
+          catch: (cause) =>
+            new ToolchainError({
+              reason: "verify-failed",
+              message: "Failed setting executable permissions",
+              cause,
+            }),
+        });
+      }
+
+      const [okFfmpeg, okFfprobe] = yield* Effect.promise(() =>
+        Promise.all([isRunnableBinary(foundFfmpeg), isRunnableBinary(foundFfprobe)]),
+      );
+      if (!okFfmpeg || !okFfprobe) {
+        return yield* new ToolchainError({
+          reason: "verify-failed",
+          message: "Extracted ffmpeg/ffprobe failed '-version' smoke check",
+        });
+      }
+
+      const targetDir = resolveManagedBinDir();
+      yield* Effect.tryPromise({
+        try: () => mkdir(targetDir, { recursive: true }),
+        catch: (cause) =>
+          new ToolchainError({
+            reason: "extract-failed",
+            message: `Failed creating target directory ${targetDir}`,
+            cause,
+          }),
+      });
+
+      const destFfmpeg = join(targetDir, ffmpegBin);
+      const destFfprobe = join(targetDir, ffprobeBin);
+      const stageFfmpeg = join(targetDir, `.${ffmpegBin}.staging`);
+      const stageFfprobe = join(targetDir, `.${ffprobeBin}.staging`);
+
+      yield* Effect.tryPromise({
+        try: async () => {
+          await copyFile(foundFfmpeg, stageFfmpeg);
+          await copyFile(foundFfprobe, stageFfprobe);
+          if (process.platform !== "win32") {
+            await chmod(stageFfmpeg, 0o755);
+            await chmod(stageFfprobe, 0o755);
+          }
+          await rename(stageFfmpeg, destFfmpeg);
+          await rename(stageFfprobe, destFfprobe);
+        },
+        catch: (cause) =>
+          new ToolchainError({
+            reason: "extract-failed",
+            message: `Failed moving binaries into ${targetDir}`,
+            cause,
+          }),
+      });
+
+      onProgress?.({
+        stage: "ready",
+        message: "FFmpeg and FFprobe are ready",
+        percent: 100,
+      });
+
+      return {
+        ffmpegPath: destFfmpeg,
+        ffprobePath: destFfprobe,
+        source: "managed" as const,
+      };
+    }),
+  );
+
+let inFlightInstall: Promise<ToolchainPaths> | null = null;
+
+/**
+ * Ensures `ffmpeg` and `ffprobe` are available, downloading if missing.
+ * Deduplicates concurrent calls within the same process.
+ */
+export const ensureToolchain = (
+  onProgress?: (progress: InstallProgress) => void,
+): Effect.Effect<ToolchainPaths, ToolchainError> =>
+  Effect.gen(function* () {
+    onProgress?.({
+      stage: "checking",
+      message: "Checking FFmpeg availability...",
+    });
+
+    const existing = yield* resolveExistingToolchain();
+    if (existing) {
+      onProgress?.({
+        stage: "ready",
+        message: `FFmpeg ready (${existing.source})`,
+        percent: 100,
+      });
+      return existing;
+    }
+
+    if (!inFlightInstall) {
+      inFlightInstall = Effect.runPromise(installToolchain(onProgress)).finally(() => {
+        inFlightInstall = null;
+      });
+    }
+
+    return yield* Effect.tryPromise({
+      try: () => inFlightInstall!,
+      catch: (err) =>
+        err instanceof ToolchainError
+          ? err
+          : new ToolchainError({
+              reason: "download-failed",
+              message: err instanceof Error ? err.message : String(err),
+              cause: err,
+            }),
+    });
+  });
+
+/**
+ * Returns full toolchain status without triggering a download.
+ * Uses a validated disk cache so subsequent launches resolve in a few milliseconds.
+ */
+export const getToolchainStatus = (): Effect.Effect<ToolchainStatus> =>
+  Effect.promise(() => {
+    if (!inFlightStatus) {
+      inFlightStatus = Effect.runPromise(
+        Effect.gen(function* () {
+          const managedBinDir = resolveManagedBinDir();
+          const existing = yield* resolveExistingToolchain();
+
+          if (!existing) {
+            return {
+              ready: false,
+              hasLibplacebo: false,
+              hardwareEncoders: [],
+              gpuName: null,
+              cpuName: getCpuDisplayName(),
+              managedBinDir,
+            };
+          }
+
+          const cached = yield* Effect.promise(() => readDiskProbeCache(existing.ffmpegPath));
+          if (cached) {
+            return {
+              ready: true,
+              source: existing.source,
+              ffmpegPath: existing.ffmpegPath,
+              ffprobePath: existing.ffprobePath,
+              hasLibplacebo: cached.hasLibplacebo,
+              hardwareEncoders: cached.hardwareEncoders,
+              gpuName: cached.gpuName,
+              cpuName: getCpuDisplayName(),
+              managedBinDir,
+            };
+          }
+
+          const [hasLibplacebo, hardwareEncoders] = yield* Effect.all([
+            checkLibplaceboSupport(existing.ffmpegPath),
+            detectHardwareEncoders(existing.ffmpegPath),
+          ]);
+          const gpuName =
+            hardwareEncoders[0]?.gpuName ??
+            (hasLibplacebo ? yield* Effect.promise(() => detectGpuNameForVendor("GPU")) : null);
+
+          yield* Effect.promise(() =>
+            writeDiskProbeCache({
+              ffmpegPath: existing.ffmpegPath,
+              hasLibplacebo,
+              hardwareEncoders,
+              gpuName,
+            }),
+          );
+
+          return {
+            ready: true,
+            source: existing.source,
+            ffmpegPath: existing.ffmpegPath,
+            ffprobePath: existing.ffprobePath,
+            hasLibplacebo,
+            hardwareEncoders,
+            gpuName,
+            cpuName: getCpuDisplayName(),
+            managedBinDir,
+          };
+        }).pipe(
+          Effect.catch((err) =>
+            Effect.succeed({
+              ready: false,
+              hasLibplacebo: false,
+              hardwareEncoders: [],
+              gpuName: null,
+              cpuName: getCpuDisplayName(),
+              managedBinDir: resolveManagedBinDir(),
+              error: err.message,
+            }),
+          ),
+        ),
+      ).finally(() => {
+        inFlightStatus = null;
+      });
+    }
+    return inFlightStatus;
+  });
+
+export interface ToolchainServiceShape {
+  readonly ensure: (
+    onProgress?: (progress: InstallProgress) => void,
+  ) => Effect.Effect<ToolchainPaths, ToolchainError>;
+  readonly status: () => Effect.Effect<ToolchainStatus>;
+  readonly supportsLibplacebo: (ffmpegPath: string) => Effect.Effect<boolean>;
+  readonly detectHardwareEncoders: (ffmpegPath: string) => Effect.Effect<HardwareEncoderInfo[]>;
+}
+
+export class ToolchainService extends Context.Service<ToolchainService, ToolchainServiceShape>()(
+  "@postkit/media/ToolchainService",
+) {}
+
+export const ToolchainLive = Layer.succeed(ToolchainService, {
+  ensure: ensureToolchain,
+  status: getToolchainStatus,
+  supportsLibplacebo: checkLibplaceboSupport,
+  detectHardwareEncoders,
+});

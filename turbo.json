@@ -1,0 +1,45 @@
+{
+  "$schema": "https://turborepo.dev/schema.json",
+  "ui": "tui",
+  "tasks": {
+    "build": {
+      "dependsOn": ["^build"],
+      "passThroughEnv": ["HUTCH_HOME"],
+      "outputs": ["dist/**"]
+    },
+    "ui#build": {
+      "dependsOn": ["^build"],
+      "passThroughEnv": ["HUTCH_HOME"],
+      "outputs": ["../desktop/dist/**"]
+    },
+    "desktop#build": {
+      "dependsOn": ["^build", "ui#build"],
+      "env": ["POSTKIT_RELEASE_URL", "POSTKIT_APP_VERSION", "ELECTROBUN_BUILD_ENV"],
+      "passThroughEnv": ["HUTCH_HOME"],
+      "outputs": ["build/**", "artifacts/**"]
+    },
+    "clean": {
+      "dependsOn": ["^clean"],
+      "cache": false
+    },
+    "lint": {
+      "dependsOn": ["^lint"]
+    },
+    "check-types": {
+      "dependsOn": ["^check-types"]
+    },
+    "dev": {
+      "cache": false,
+      "persistent": true,
+      "passThroughEnv": [
+        "WAYLAND_DISPLAY",
+        "GDK_BACKEND",
+        "GDK_SCALE",
+        "GDK_DPI_SCALE",
+        "XDG_SESSION_TYPE",
+        "XDG_CURRENT_DESKTOP",
+        "GTK_USE_PORTAL"
+      ]
+    }
+  }
+}

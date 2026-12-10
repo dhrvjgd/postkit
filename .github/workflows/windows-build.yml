@@ -1,0 +1,104 @@
+name: Windows Build
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+jobs:
+  build-windows:
+    name: Build & Package (Windows x64)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        env:
+          GIT_DEFAULT_HASH: sha256
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "latest"
+
+      - name: Install Hutch CLI
+        shell: pwsh
+        run: |
+          & ([scriptblock]::Create((irm https://hutch.blackboard.sh/hutch/install.ps1))) -NoModifyPath
+          $hutchBin = Join-Path $HOME ".hutch\bin"
+          Add-Content -Path $env:GITHUB_PATH -Value $hutchBin
+
+      - name: Verify Hutch CLI
+        shell: pwsh
+        run: hutch --version
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Prepare Electrobun devkit
+        run: bun run --cwd apps/desktop prepare
+
+      - name: Typecheck
+        run: bun run check-types
+
+      - name: Cache FFmpeg toolchain
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}\postkit-ffmpeg
+          key: ffmpeg-${{ runner.os }}-${{ hashFiles('packages/media/src/toolchain.ts') }}
+
+      - name: Install FFmpeg toolchain
+        shell: pwsh
+        env:
+          POSTKIT_BIN_DIR: ${{ runner.temp }}\postkit-ffmpeg
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          bun run ffmpeg:install
+          Add-Content -Path $env:GITHUB_PATH -Value $env:POSTKIT_BIN_DIR
+
+      - name: Run tests
+        shell: pwsh
+        run: |
+          bun test apps/desktop/src/updater.test.ts
+          bun test packages/media/src/media.test.ts
+
+      - name: Resolve release metadata
+        id: meta
+        shell: pwsh
+        run: |
+          $version = ""
+          if ($env:GITHUB_REF_TYPE -eq "tag" -and $env:GITHUB_REF_NAME -match '^v(\d+\.\d+\.\d+(?:[-+].+)?)$') {
+            $version = $Matches[1]
+          }
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "version=$version"
+
+      - name: Build Windows desktop app
+        env:
+          POSTKIT_RELEASE_URL: https://github.com/${{ github.repository }}/releases/latest/download
+          POSTKIT_APP_VERSION: ${{ steps.meta.outputs.version }}
+        run: bun run build --filter=desktop
+
+      - name: List Windows artifacts
+        shell: pwsh
+        run: Get-ChildItem -Recurse apps/desktop/artifacts | Format-Table Name, Length, FullName
+
+      - name: Upload Windows build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: postkit-windows-x64
+          path: apps/desktop/artifacts/**
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: apps/desktop/artifacts/*
+          generate_release_notes: true

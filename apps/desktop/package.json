@@ -1,0 +1,22 @@
+{
+  "name": "desktop",
+  "version": "0.1.0",
+  "private": true,
+  "description": "PostKit",
+  "scripts": {
+    "dev": "hutch electrobun dev --watch",
+    "build": "hutch electrobun build --env=stable",
+    "start": "hutch electrobun dev",
+    "prepare": "hutch electrobun prepare",
+    "check-types": "tsrs --noEmit",
+    "clean": "bun -e \"for (const p of ['.cottontail-tmp','.hutch','build','dist','artifacts']) require('node:fs').rmSync(p,{recursive:true,force:true})\""
+  },
+  "dependencies": {
+    "@postkit/media": "workspace:*",
+    "effect": "catalog:"
+  },
+  "devDependencies": {
+    "@types/bun": "latest",
+    "electrobun": "^2.0.8"
+  }
+}

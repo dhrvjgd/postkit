@@ -1,0 +1,478 @@
+import { stat } from "node:fs/promises";
+import { basename, extname } from "node:path";
+
+import { Effect } from "effect";
+
+import { ProbeError, type ToolchainError } from "./errors.js";
+import { ToolchainService } from "./toolchain.js";
+import type { HdrType, MediaInfo, ProbeFileResult } from "./types.js";
+
+interface FfprobeSideData {
+  side_data_type?: string;
+  max_luminance?: string;
+  min_luminance?: string;
+  max_content?: number;
+  max_average?: number;
+  dv_profile?: number;
+}
+
+interface FfprobeStream {
+  codec_type?: string;
+  codec_name?: string;
+  profile?: string;
+  width?: number;
+  height?: number;
+  pix_fmt?: string;
+  bits_per_raw_sample?: string;
+  bit_rate?: string;
+  color_space?: string;
+  color_transfer?: string;
+  color_primaries?: string;
+  avg_frame_rate?: string;
+  r_frame_rate?: string;
+  duration?: string;
+  nb_frames?: string;
+  sample_rate?: string;
+  channels?: number;
+  tags?: Record<string, string>;
+  disposition?: {
+    attached_pic?: number;
+  };
+  side_data_list?: FfprobeSideData[];
+}
+
+interface FfprobeOutput {
+  format?: {
+    format_name?: string;
+    format_long_name?: string;
+    duration?: string;
+    size?: string;
+    bit_rate?: string;
+    tags?: Record<string, string>;
+  };
+  streams?: FfprobeStream[];
+}
+
+const IMAGE_CODECS = new Set([
+  "png",
+  "apng",
+  "mjpeg",
+  "ljpeg",
+  "webp",
+  "bmp",
+  "tiff",
+  "gif",
+  "svg",
+  "ppm",
+  "pgm",
+  "pbm",
+  "pam",
+  "pcx",
+  "targa",
+  "sgi",
+  "exr",
+  "dpx",
+  "qoi",
+  "jxl",
+  "jpeg2000",
+]);
+
+const STILL_IMAGE_EXTENSIONS = new Set([
+  ".png",
+  ".jpg",
+  ".jpeg",
+  ".webp",
+  ".gif",
+  ".bmp",
+  ".tif",
+  ".tiff",
+  ".svg",
+  ".heic",
+  ".heif",
+  ".avif",
+  ".jxl",
+  ".ico",
+]);
+
+function isStillImageOrAttachment(
+  filePath: string,
+  formatName: string | undefined,
+  video: FfprobeStream,
+  durationSeconds: number,
+): boolean {
+  if (video.disposition?.attached_pic === 1) return true;
+  const codec = (video.codec_name ?? "").toLowerCase();
+  if (IMAGE_CODECS.has(codec)) return true;
+  const fmt = (formatName ?? "").toLowerCase();
+  if (fmt.includes("image2") || fmt.endsWith("_pipe") || fmt === "svg_pipe" || fmt === "ico") {
+    return true;
+  }
+  const ext = extname(filePath).toLowerCase();
+  const frames = Number(video.nb_frames);
+  if (
+    STILL_IMAGE_EXTENSIONS.has(ext) &&
+    ((Number.isFinite(frames) && frames <= 1) || durationSeconds <= 0.1)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function parseFrameRate(raw?: string): number | null {
+  if (!raw || raw === "0/0") return null;
+  const parts = raw.split("/");
+  if (parts.length === 2) {
+    const num = Number(parts[0]);
+    const den = Number(parts[1]);
+    if (Number.isFinite(num) && Number.isFinite(den) && den > 0) {
+      return Math.round((num / den) * 1000) / 1000;
+    }
+  }
+  const num = Number(raw);
+  return Number.isFinite(num) && num > 0 ? num : null;
+}
+
+function detectHdrType(stream: FfprobeStream): HdrType {
+  const transfer = (stream.color_transfer ?? "").toLowerCase();
+  const primaries = (stream.color_primaries ?? "").toLowerCase();
+  const space = (stream.color_space ?? "").toLowerCase();
+  const hasHdrSideData = (stream.side_data_list ?? []).some((sd) => {
+    const t = (sd.side_data_type ?? "").toLowerCase();
+    return t.includes("mastering display") || t.includes("content light") || t.includes("dovi");
+  });
+
+  if (transfer === "smpte2084" || transfer === "smpte-st-2084") {
+    return "pq";
+  }
+  if (transfer === "arib-std-b67") {
+    return "hlg";
+  }
+  if (primaries === "bt2020" || space.startsWith("bt2020") || hasHdrSideData) {
+    return "bt2020";
+  }
+  return "sdr";
+}
+
+function parsePositiveNumber(raw: unknown): number | null {
+  const num = typeof raw === "number" ? raw : Number(raw);
+  return Number.isFinite(num) && num > 0 ? num : null;
+}
+
+function buildTagMap(...sources: Array<Record<string, string> | undefined>): Map<string, string> {
+  const map = new Map<string, string>();
+  for (const src of sources) {
+    if (!src) continue;
+    for (const [k, v] of Object.entries(src)) {
+      if (typeof v !== "string") continue;
+      const trimmed = v.trim();
+      if (!trimmed) continue;
+      const key = k.toLowerCase();
+      if (!map.has(key)) {
+        map.set(key, trimmed);
+      }
+    }
+  }
+  return map;
+}
+
+function combineMakeModel(make: string | undefined, model: string | undefined): string | null {
+  if (make && model) {
+    if (model.toLowerCase().startsWith(make.toLowerCase())) {
+      return model;
+    }
+    return `${make} ${model}`;
+  }
+  return model ?? make ?? null;
+}
+
+function parseDeviceMetadata(tags: Map<string, string>): string | null {
+  return (
+    combineMakeModel(tags.get("com.apple.quicktime.make"), tags.get("com.apple.quicktime.model")) ??
+    combineMakeModel(tags.get("com.android.manufacturer"), tags.get("com.android.model")) ??
+    combineMakeModel(tags.get("make"), tags.get("model")) ??
+    tags.get("com.xiaomi.product.marketname") ??
+    tags.get("device_model") ??
+    tags.get("camera_model_name") ??
+    tags.get("device") ??
+    tags.get("camera") ??
+    null
+  );
+}
+
+function parseSoftwareMetadata(tags: Map<string, string>): string | null {
+  return (
+    tags.get("com.apple.quicktime.software") ??
+    tags.get("software") ??
+    tags.get("writing_application") ??
+    tags.get("com.android.version") ??
+    tags.get("encoder") ??
+    null
+  );
+}
+
+function parseCapturedAt(tags: Map<string, string>): string | null {
+  return (
+    tags.get("com.apple.quicktime.creationdate") ??
+    tags.get("creation_time") ??
+    tags.get("date") ??
+    null
+  );
+}
+
+function parseBitDepth(video: FfprobeStream): number | null {
+  const raw = parsePositiveNumber(video.bits_per_raw_sample);
+  if (raw) return raw;
+  const pixFmt = (video.pix_fmt ?? "").toLowerCase();
+  if (!pixFmt) return null;
+  if (pixFmt.includes("16") || pixFmt.startsWith("p016")) return 16;
+  if (pixFmt.includes("12") || pixFmt.startsWith("p012")) return 12;
+  if (pixFmt.includes("10") || pixFmt.startsWith("p010")) return 10;
+  if (
+    pixFmt === "yuv420p" ||
+    pixFmt === "yuvj420p" ||
+    pixFmt === "yuv422p" ||
+    pixFmt === "yuv444p" ||
+    pixFmt === "nv12" ||
+    pixFmt === "nv21"
+  ) {
+    return 8;
+  }
+  return null;
+}
+
+function parseLuminanceValue(raw?: string): number | null {
+  if (!raw) return null;
+  const parts = raw.split("/");
+  if (parts.length === 2) {
+    const num = Number(parts[0]);
+    const den = Number(parts[1]);
+    if (Number.isFinite(num) && Number.isFinite(den) && den > 0 && num > 0) {
+      return Math.round(num / den);
+    }
+  }
+  const num = Number(raw);
+  return Number.isFinite(num) && num > 0 ? Math.round(num) : null;
+}
+
+function parsePeakNits(sideDataList?: FfprobeSideData[]): number | null {
+  if (!sideDataList) return null;
+  let masteringMax: number | null = null;
+  for (const sd of sideDataList) {
+    const type = (sd.side_data_type ?? "").toLowerCase();
+    if (
+      type.includes("content light") &&
+      typeof sd.max_content === "number" &&
+      sd.max_content > 0
+    ) {
+      return Math.round(sd.max_content);
+    }
+    if (type.includes("mastering display") && sd.max_luminance) {
+      masteringMax = parseLuminanceValue(sd.max_luminance);
+    }
+  }
+  return masteringMax;
+}
+
+function parseDolbyVisionProfile(sideDataList?: FfprobeSideData[]): number | null {
+  if (!sideDataList) return null;
+  for (const sd of sideDataList) {
+    const type = (sd.side_data_type ?? "").toLowerCase();
+    if ((type.includes("dovi") || type.includes("dolby")) && typeof sd.dv_profile === "number") {
+      return sd.dv_profile;
+    }
+  }
+  return null;
+}
+
+/**
+ * Inspects a video file via `ffprobe` and classifies its HDR color metadata.
+ */
+export const probeVideo = (
+  filePath: string,
+): Effect.Effect<MediaInfo, ProbeError | ToolchainError, ToolchainService> =>
+  Effect.gen(function* () {
+    const fileStats = yield* Effect.tryPromise({
+      try: () => stat(filePath),
+      catch: (cause) =>
+        new ProbeError({
+          filePath,
+          message: `Cannot read file: ${filePath}`,
+          cause,
+        }),
+    });
+
+    if (!fileStats.isFile()) {
+      return yield* new ProbeError({
+        filePath,
+        message: `Path is not a file: ${filePath}`,
+      });
+    }
+
+    const toolchain = yield* ToolchainService;
+    const { ffprobePath } = yield* toolchain.ensure();
+
+    const procResult = yield* Effect.tryPromise({
+      try: async (signal) => {
+        const proc = Bun.spawn(
+          [
+            ffprobePath,
+            "-v",
+            "quiet",
+            "-print_format",
+            "json",
+            "-show_format",
+            "-show_streams",
+            filePath,
+          ],
+          { stdout: "pipe", stderr: "pipe", windowsHide: true },
+        );
+        const onAbort = () => {
+          if (proc.exitCode === null) {
+            if (process.platform === "win32") proc.kill();
+            else proc.kill("SIGKILL");
+          }
+        };
+        if (signal.aborted) {
+          onAbort();
+        } else {
+          signal.addEventListener("abort", onAbort, { once: true });
+        }
+        try {
+          const [stdout, stderr, exitCode] = await Promise.all([
+            new Response(proc.stdout).text(),
+            new Response(proc.stderr).text(),
+            proc.exited,
+          ]);
+          return { stdout, stderr, exitCode };
+        } finally {
+          signal.removeEventListener("abort", onAbort);
+        }
+      },
+      catch: (cause) =>
+        new ProbeError({
+          filePath,
+          message: `Failed executing ffprobe on ${basename(filePath)}`,
+          cause,
+        }),
+    });
+
+    if (procResult.exitCode !== 0) {
+      return yield* new ProbeError({
+        filePath,
+        message: procResult.stderr.trim() || `ffprobe exited with code ${procResult.exitCode}`,
+      });
+    }
+
+    let parsed: FfprobeOutput;
+    try {
+      parsed = JSON.parse(procResult.stdout) as FfprobeOutput;
+    } catch (cause) {
+      return yield* new ProbeError({
+        filePath,
+        message: "Failed parsing ffprobe JSON output",
+        cause,
+      });
+    }
+
+    const streams = parsed.streams ?? [];
+    const video = streams.find(
+      (s) => s.codec_type === "video" && s.disposition?.attached_pic !== 1,
+    );
+    if (!video) {
+      return yield* new ProbeError({
+        filePath,
+        message: "Not a video file",
+      });
+    }
+
+    const audio = streams.find((s) => s.codec_type === "audio");
+    const durationSeconds = Number(parsed.format?.duration) || Number(video.duration) || 0;
+
+    if (isStillImageOrAttachment(filePath, parsed.format?.format_name, video, durationSeconds)) {
+      return yield* new ProbeError({
+        filePath,
+        message: "Not a video file",
+      });
+    }
+
+    const hdrType = detectHdrType(video);
+    const tags = buildTagMap(parsed.format?.tags, video.tags, audio?.tags);
+    const containerExt = extname(filePath).slice(1).trim().toUpperCase();
+    const containerFormat =
+      containerExt || parsed.format?.format_name?.split(",")[0]?.trim().toUpperCase() || null;
+
+    return {
+      filePath,
+      fileName: basename(filePath),
+      fileSizeBytes: fileStats.size,
+      durationSeconds: Number.isFinite(durationSeconds) ? durationSeconds : 0,
+      width: video.width ?? 0,
+      height: video.height ?? 0,
+      fps: parseFrameRate(video.avg_frame_rate) ?? parseFrameRate(video.r_frame_rate),
+      codecName: video.codec_name ?? "unknown",
+      codecProfile: video.profile ?? null,
+      pixelFormat: video.pix_fmt ?? "unknown",
+      bitDepth: parseBitDepth(video),
+      videoBitrateBps: parsePositiveNumber(video.bit_rate),
+      bitrateBps: parsePositiveNumber(parsed.format?.bit_rate),
+      containerFormat,
+      colorSpace: video.color_space ?? "unknown",
+      colorTransfer: video.color_transfer ?? "unknown",
+      colorPrimaries: video.color_primaries ?? "unknown",
+      hdrType,
+      isHdr: hdrType !== "sdr",
+      hdrPeakNits: parsePeakNits(video.side_data_list),
+      dolbyVisionProfile: parseDolbyVisionProfile(video.side_data_list),
+      hasAudio: Boolean(audio),
+      audioCodec: audio?.codec_name ?? null,
+      audioChannels: parsePositiveNumber(audio?.channels),
+      audioSampleRate: parsePositiveNumber(audio?.sample_rate),
+      device: parseDeviceMetadata(tags),
+      software: parseSoftwareMetadata(tags),
+      capturedAt: parseCapturedAt(tags),
+    };
+  });
+
+/**
+ * Probes multiple video files concurrently using bounded Effect fibers.
+ */
+export const probeVideos = (
+  filePaths: readonly string[],
+): Effect.Effect<MediaInfo[], ProbeError | ToolchainError, ToolchainService> =>
+  Effect.gen(function* () {
+    const toolchain = yield* ToolchainService;
+    yield* toolchain.ensure();
+    return yield* Effect.forEach(filePaths, (filePath) => probeVideo(filePath), {
+      concurrency: 4,
+    });
+  });
+
+/**
+ * Probes multiple files concurrently, isolating invalid/non-video file errors per file.
+ */
+export const probeVideosSettled = (
+  filePaths: readonly string[],
+): Effect.Effect<ProbeFileResult[], ToolchainError, ToolchainService> =>
+  Effect.gen(function* () {
+    const toolchain = yield* ToolchainService;
+    yield* toolchain.ensure();
+    return yield* Effect.forEach(
+      filePaths,
+      (filePath) =>
+        probeVideo(filePath).pipe(
+          Effect.result,
+          Effect.map((outcome): ProbeFileResult => {
+            if (outcome._tag === "Success") {
+              return { ok: true, media: outcome.success };
+            }
+            return {
+              ok: false,
+              filePath,
+              fileName: basename(filePath),
+              message: outcome.failure.message,
+            };
+          }),
+        ),
+      { concurrency: 4 },
+    );
+  });

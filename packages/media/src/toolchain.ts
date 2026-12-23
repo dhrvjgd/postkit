@@ -32,36 +32,46 @@ interface ArchiveSpec {
   readonly url: string;
   readonly archiveName: string;
   readonly sha256?: string;
+  readonly checksumsUrl?: string;
+  readonly checksumFileName?: string;
   readonly expectedSize?: number;
 }
+
+const FFMPEG_BUILDS_BASE_URL =
+  "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/latest";
+const FFMPEG_BUILDS_CHECKSUMS_URL = `${FFMPEG_BUILDS_BASE_URL}/checksums.sha256`;
 
 const FFMPEG_MANIFEST: Record<string, readonly ArchiveSpec[]> = {
   "linux-x64": [
     {
-      url: "https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-12-09-12-43/ffmpeg-n9.1-16-gc287508b84-linux64-gpl-9.1.tar.xz",
+      url: `${FFMPEG_BUILDS_BASE_URL}/ffmpeg-n9.1-latest-linux64-gpl-9.1.tar.xz`,
       archiveName: "ffmpeg-linux64.tar.xz",
-      sha256: "fdb4dd608bbd9acdc38015358ab09f7b8c1c2be04a28147027666157ce833b1c",
+      checksumsUrl: FFMPEG_BUILDS_CHECKSUMS_URL,
+      checksumFileName: "ffmpeg-n9.1-latest-linux64-gpl-9.1.tar.xz",
     },
   ],
   "linux-arm64": [
     {
-      url: "https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-12-09-12-43/ffmpeg-n9.1-16-gc287508b84-linuxarm64-gpl-9.1.tar.xz",
+      url: `${FFMPEG_BUILDS_BASE_URL}/ffmpeg-n9.1-latest-linuxarm64-gpl-9.1.tar.xz`,
       archiveName: "ffmpeg-linuxarm64.tar.xz",
-      sha256: "8bfab154568b27cd6896b950ffdb3bb44006c46a8c805ec9cab5d78515d196ca",
+      checksumsUrl: FFMPEG_BUILDS_CHECKSUMS_URL,
+      checksumFileName: "ffmpeg-n9.1-latest-linuxarm64-gpl-9.1.tar.xz",
     },
   ],
   "win32-x64": [
     {
-      url: "https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-12-09-12-43/ffmpeg-n9.1-16-gc287508b84-win64-gpl-9.1.zip",
+      url: `${FFMPEG_BUILDS_BASE_URL}/ffmpeg-n9.1-latest-win64-gpl-9.1.zip`,
       archiveName: "ffmpeg-win64.zip",
-      sha256: "7c2a9c855276c3db93c792d38c95bce352d602f7f9cdb321551b54cb2a11d5f3",
+      checksumsUrl: FFMPEG_BUILDS_CHECKSUMS_URL,
+      checksumFileName: "ffmpeg-n9.1-latest-win64-gpl-9.1.zip",
     },
   ],
   "win32-arm64": [
     {
-      url: "https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-12-09-12-43/ffmpeg-n9.1-16-gc287508b84-winarm64-gpl-9.1.zip",
+      url: `${FFMPEG_BUILDS_BASE_URL}/ffmpeg-n9.1-latest-winarm64-gpl-9.1.zip`,
       archiveName: "ffmpeg-winarm64.zip",
-      sha256: "f10f31476a1e24ff56f0882c8283e3f2ba03bb1be69a54dc6b665fcac3955c2c",
+      checksumsUrl: FFMPEG_BUILDS_CHECKSUMS_URL,
+      checksumFileName: "ffmpeg-n9.1-latest-winarm64-gpl-9.1.zip",
     },
   ],
   "darwin-x64": [
@@ -261,12 +271,18 @@ async function downloadFileWithProgress(
     message: `Verifying ${spec.archiveName}...`,
   });
 
-  if (spec.sha256) {
+  const expectedSha256 =
+    spec.sha256 ??
+    (spec.checksumsUrl && spec.checksumFileName
+      ? await fetchExpectedSha256(spec.checksumsUrl, spec.checksumFileName, headers)
+      : undefined);
+
+  if (expectedSha256) {
     const actual = hasher.digest("hex");
-    if (actual !== spec.sha256) {
+    if (actual !== expectedSha256) {
       throw new ToolchainError({
         reason: "checksum-mismatch",
-        message: `SHA-256 mismatch for ${spec.archiveName}: expected ${spec.sha256}, got ${actual}`,
+        message: `SHA-256 mismatch for ${spec.archiveName}: expected ${expectedSha256}, got ${actual}`,
       });
     }
   } else if (spec.expectedSize && received !== spec.expectedSize) {
@@ -275,6 +291,31 @@ async function downloadFileWithProgress(
       message: `Size mismatch for ${spec.archiveName}: expected ${spec.expectedSize} bytes, got ${received}`,
     });
   }
+}
+
+async function fetchExpectedSha256(
+  checksumsUrl: string,
+  fileName: string,
+  headers: Record<string, string>,
+): Promise<string> {
+  const response = await fetch(checksumsUrl, { headers, redirect: "follow" });
+  if (!response.ok) {
+    throw new ToolchainError({
+      reason: "download-failed",
+      message: `Failed to fetch checksums (${response.status} ${response.statusText}) from ${checksumsUrl}`,
+    });
+  }
+  const text = await response.text();
+  for (const line of text.split(/\r?\n/)) {
+    const match = /^([0-9a-fA-F]{64})\s+\*?(.+)$/.exec(line.trim());
+    if (match?.[2] === fileName) {
+      return match[1]!.toLowerCase();
+    }
+  }
+  throw new ToolchainError({
+    reason: "checksum-mismatch",
+    message: `SHA-256 entry for ${fileName} not found in ${checksumsUrl}`,
+  });
 }
 
 const libplaceboCache = new Map<string, boolean>();

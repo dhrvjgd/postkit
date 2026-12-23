@@ -4,10 +4,13 @@ import { mkdir, rename, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, extname, join, resolve } from "node:path";
 
+import type { Readable } from "node:stream";
+
 import { Effect } from "effect";
 
 import { ConversionError, type ProbeError, type ToolchainError } from "./errors.js";
 import { probeVideo } from "./probe.js";
+import { readStreamToString, spawnProcess } from "./process.js";
 import { ToolchainService } from "./toolchain.js";
 import type {
   BatchConvertOptions,
@@ -566,10 +569,10 @@ export function buildConversionArgs(
 }
 
 function killChildProcess(proc: {
-  exitCode: number | null;
-  kill: (signal?: number | NodeJS.Signals) => void;
+  exitCode: () => number | null;
+  kill: (signal?: NodeJS.Signals) => void;
 }): void {
-  if (proc.exitCode !== null) return;
+  if (proc.exitCode() !== null) return;
   if (process.platform === "win32") proc.kill();
   else proc.kill("SIGKILL");
 }
@@ -608,10 +611,9 @@ const runFfmpegAttempt = (
       const proc = yield* Effect.acquireRelease(
         Effect.try({
           try: () =>
-            Bun.spawn([ffmpegPath, ...args], {
+            spawnProcess(ffmpegPath, args, {
               stdout: "pipe",
               stderr: "pipe",
-              windowsHide: true,
             }),
           catch: (cause) =>
             new ConversionError({
@@ -621,7 +623,7 @@ const runFfmpegAttempt = (
         }),
         (child, exit) =>
           Effect.promise(async () => {
-            if (child.exitCode === null) {
+            if (child.exitCode() === null) {
               killChildProcess(child);
               await child.exited.catch(() => {});
             }
@@ -636,8 +638,7 @@ const runFfmpegAttempt = (
       );
 
       const duration = media.durationSeconds;
-      const stderrPromise = new Response(proc.stderr).text();
-      const reader = proc.stdout.getReader();
+      const stderrPromise = readStreamToString(proc.stderr);
       let wasInterrupted = false;
 
       const progressLoop = async () => {
@@ -648,10 +649,9 @@ const runFfmpegAttempt = (
         let fps: number | undefined;
 
         try {
-          while (true) {
-            const { done, value } = await reader.read();
-            if (done) break;
-            buffer += decoder.decode(value, { stream: true });
+          if (!proc.stdout) return;
+          for await (const chunk of proc.stdout as AsyncIterable<Buffer>) {
+            buffer += decoder.decode(chunk, { stream: true });
 
             const lines = buffer.split(/\r?\n/);
             buffer = lines.pop() ?? "";
@@ -698,12 +698,12 @@ const runFfmpegAttempt = (
         }
       };
 
-      const [, stderrText, exitCode] = yield* Effect.tryPromise({
+      const [, stderrText, rawExitCode] = yield* Effect.tryPromise({
         try: (signal) => {
           const onAbort = () => {
             wasInterrupted = true;
             killChildProcess(proc);
-            reader.cancel().catch(() => {});
+            (proc.stdout as Readable | null)?.destroy();
           };
           if (signal.aborted) {
             onAbort();
@@ -726,6 +726,7 @@ const runFfmpegAttempt = (
         return yield* Effect.interrupt;
       }
 
+      const exitCode = rawExitCode ?? 1;
       if (exitCode !== 0) {
         const tail = stderrText
           .split(/\r?\n/)

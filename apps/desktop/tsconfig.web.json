@@ -1,0 +1,26 @@
+{
+  "extends": "@electron-toolkit/tsconfig/tsconfig.web.json",
+  "include": [
+    "src/renderer/src/env.d.ts",
+    "src/renderer/src/**/*",
+    "src/renderer/src/**/*.svelte",
+    "src/preload/*.d.ts"
+  ],
+  "compilerOptions": {
+    "verbatimModuleSyntax": true,
+    "useDefineForClassFields": true,
+    "composite": true,
+    "strict": true,
+    "allowJs": true,
+    "checkJs": true,
+    "moduleDetection": "force",
+    "allowArbitraryExtensions": true,
+    "types": ["svelte", "vite/client"],
+    "lib": ["ESNext", "DOM", "DOM.Iterable"],
+    "paths": {
+      "#lib": ["./src/renderer/src/lib"],
+      "#lib/*": ["./src/renderer/src/lib/*"]
+    }
+  },
+  "contentMappers": [{ "package": "@sveltejs/ts-content-mapper" }]
+}

@@ -19,12 +19,9 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: "22"
+        uses: actions/checkout@v7
+        env:
+          GIT_DEFAULT_HASH: sha256
 
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
@@ -38,7 +35,7 @@ jobs:
         run: bun run check-types
 
       - name: Cache FFmpeg toolchain
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ runner.temp }}\postkit-ffmpeg
           key: ffmpeg-${{ runner.os }}-${{ hashFiles('packages/media/src/toolchain.ts') }}
@@ -90,7 +87,7 @@ jobs:
         run: Get-ChildItem -Recurse apps/desktop/dist | Format-Table Name, Length, FullName
 
       - name: Upload Windows build artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: postkit-windows-x64
           path: apps/desktop/dist/**
@@ -98,7 +95,7 @@ jobs:
 
       - name: Publish GitHub Release
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           files: |
             apps/desktop/dist/*.exe

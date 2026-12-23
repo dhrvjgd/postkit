@@ -14,7 +14,6 @@ Minimal desktop **HDR → SDR** video converter built with **Electron**, **Effec
 ## Prerequisites
 
 - [Bun](https://bun.sh) 1.5+
-- Node.js 22+ (used by Electron's build tooling)
 
 ## Commands
 

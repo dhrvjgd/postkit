@@ -9,7 +9,7 @@
     "format": "bun fmt",
     "lint": "bun lint",
     "typecheck:node": "bun check --noEmit -p tsconfig.node.json --composite false",
-    "svelte-check": "svelte-check --tsconfig ./tsconfig.json",
+    "svelte-check": "svelte-check --tsconfig ./tsconfig.web.json",
     "typecheck": "bun run typecheck:node && bun run svelte-check",
     "check-types": "bun run typecheck",
     "test": "bun test src/main/updater.test.ts",
@@ -34,7 +34,6 @@
     "@hugeicons/svelte": "catalog:",
     "@internationalized/date": "^3.12.4",
     "@postkit/media": "workspace:*",
-    "@sveltejs/ts-content-mapper": "^0.2.2",
     "@sveltejs/vite-plugin-svelte": "catalog:",
     "@tailwindcss/vite": "catalog:",
     "@types/bun": "^1.5.0",
@@ -52,7 +51,7 @@
     "tailwind-variants": "catalog:",
     "tailwindcss": "catalog:",
     "tw-animate-css": "catalog:",
-    "typescript": "catalog:",
+    "typescript": "catalog:typescript6",
     "vite": "catalog:"
   },
   "productName": "PostKit"

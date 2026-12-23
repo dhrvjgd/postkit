@@ -21,6 +21,5 @@
       "#lib": ["./src/renderer/src/lib"],
       "#lib/*": ["./src/renderer/src/lib/*"]
     }
-  },
-  "contentMappers": [{ "package": "@sveltejs/ts-content-mapper" }]
+  }
 }

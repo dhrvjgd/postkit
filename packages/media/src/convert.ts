@@ -3,7 +3,6 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { mkdir, rename, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, extname, join, resolve } from "node:path";
-
 import type { Readable } from "node:stream";
 
 import { Effect } from "effect";
@@ -403,9 +402,7 @@ function ensureNaturalToneMapShaderPath(mode: NaturalShaderMode): string {
 
 /** Escape a file path for two-level FFmpeg filter option parsing (libavfilter -> AVOption). */
 export function escapeFfmpegFilterValue(value: string): string {
-  return value
-    .replace(/([:=\\' ])/g, "\\$1")
-    .replace(/([\\,[\];'])/g, "\\$1");
+  return value.replace(/([:=\\' ])/g, "\\$1").replace(/([\\,[\];'])/g, "\\$1");
 }
 
 function resolveCpuToneMap(toneMap: ToneMapAlgorithm): "hable" | "mobius" | "reinhard" {
@@ -448,9 +445,7 @@ function buildFilterGraph(
     // Pass raw [0,1] HLG/PQ code values straight into the hook without libplacebo
     // applying its lower-gamma SDR HLG OOTF or DoVi 8.4 highlight trim.
     const primaries =
-      media.colorPrimaries && media.colorPrimaries !== "unknown"
-        ? media.colorPrimaries
-        : "bt2020";
+      media.colorPrimaries && media.colorPrimaries !== "unknown" ? media.colorPrimaries : "bt2020";
     const space =
       media.colorSpace && media.colorSpace !== "unknown" ? media.colorSpace : "bt2020nc";
     stages.push(

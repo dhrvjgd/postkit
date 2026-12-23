@@ -4,10 +4,7 @@ import { join } from "node:path";
 import { app } from "electron";
 import { autoUpdater, type ProgressInfo } from "electron-updater";
 
-import type {
-  UpdaterBackend,
-  UpdaterDownloadCallbacks,
-} from "./updater.js";
+import type { UpdaterBackend, UpdaterDownloadCallbacks } from "./updater.js";
 
 function resolveReleaseUrl(): string | null {
   const value = process.env["POSTKIT_RELEASE_URL"]?.trim();

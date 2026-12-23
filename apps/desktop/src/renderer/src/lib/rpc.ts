@@ -13,9 +13,8 @@ export const desktopPlatform: DesktopPlatform | null = isDesktopRuntime
   ? window.postkit.platform
   : null;
 
-type RequestArgs<K extends PostkitRequestName> = PostkitRequestParams<K> extends undefined
-  ? []
-  : [params: PostkitRequestParams<K>];
+type RequestArgs<K extends PostkitRequestName> =
+  PostkitRequestParams<K> extends undefined ? [] : [params: PostkitRequestParams<K>];
 
 type DesktopRpc = {
   [K in PostkitRequestName]: (...args: RequestArgs<K>) => Promise<PostkitResponse<K>>;

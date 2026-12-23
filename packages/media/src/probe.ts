@@ -316,15 +316,7 @@ export const probeVideo = (
       try: async (signal) => {
         const proc = spawnProcess(
           ffprobePath,
-          [
-            "-v",
-            "quiet",
-            "-print_format",
-            "json",
-            "-show_format",
-            "-show_streams",
-            filePath,
-          ],
+          ["-v", "quiet", "-print_format", "json", "-show_format", "-show_streams", filePath],
           { stdout: "pipe", stderr: "pipe", signal },
         );
         const [stdout, stderr, exitCode] = await Promise.all([

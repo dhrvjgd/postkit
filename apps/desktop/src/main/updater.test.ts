@@ -12,9 +12,7 @@ import {
 function createMockUpdater(overrides?: {
   configured?: boolean;
   checkResult?: UpdaterCheckResult;
-  downloadBehavior?: (
-    callbacks: UpdaterDownloadCallbacks | undefined,
-  ) => Promise<void>;
+  downloadBehavior?: (callbacks: UpdaterDownloadCallbacks | undefined) => Promise<void>;
   quitAndInstallBehavior?: (() => void | Promise<void>) | null;
 }) {
   let checkCalls = 0;

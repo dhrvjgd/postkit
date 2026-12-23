@@ -5,8 +5,8 @@ import {
   mkdir,
   mkdtemp,
   open,
-  readFile,
   readdir,
+  readFile,
   rename,
   rm,
   stat,
@@ -139,11 +139,7 @@ async function findBinaryRecursive(dir: string, targetName: string): Promise<str
 
 async function extractArchive(archivePath: string, destDir: string): Promise<void> {
   if (process.platform === "win32" && !archivePath.endsWith(".tar.xz")) {
-    const systemTar = join(
-      process.env["SystemRoot"] || "C:\\Windows",
-      "System32",
-      "tar.exe",
-    );
+    const systemTar = join(process.env["SystemRoot"] || "C:\\Windows", "System32", "tar.exe");
     try {
       const tarResult = await runProcess(systemTar, ["-xf", archivePath, "-C", destDir]);
       if (tarResult.exitCode === 0) {
@@ -233,11 +229,7 @@ async function downloadFileWithProgress(
         hasher.update(value);
         let offset = 0;
         while (offset < value.byteLength) {
-          const { bytesWritten } = await fileHandle.write(
-            value,
-            offset,
-            value.byteLength - offset,
-          );
+          const { bytesWritten } = await fileHandle.write(value, offset, value.byteLength - offset);
           offset += bytesWritten;
         }
         received += value.byteLength;
@@ -471,9 +463,7 @@ async function detectGpuNameForVendor(vendor: HardwareVendor | null): Promise<st
 async function resolveVaapiVendor(renderNode: string): Promise<HardwareVendor> {
   try {
     const nodeName = basename(renderNode);
-    const vendorHex = (
-      await readFile(`/sys/class/drm/${nodeName}/device/vendor`, "utf8")
-    )
+    const vendorHex = (await readFile(`/sys/class/drm/${nodeName}/device/vendor`, "utf8"))
       .trim()
       .toLowerCase();
     if (vendorHex === "0x8086") return "Intel";

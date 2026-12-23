@@ -199,8 +199,7 @@ export function createAppUpdaterController(options: AppUpdaterControllerOptions)
             phase: "error",
             message: undefined,
             error:
-              state.error ||
-              "Could not restart automatically. Please close and reopen PostKit.",
+              state.error || "Could not restart automatically. Please close and reopen PostKit.",
           });
         }
       }, applyTimeoutMs);

@@ -2,15 +2,16 @@ import { randomUUID } from "node:crypto";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 
+import { electronApp, is, optimizer } from "@electron-toolkit/utils";
 import {
+  type BatchConvertOptions,
+  type BatchConvertResult,
   convertBatchHdrToSdr,
   ensureToolchain,
   getToolchainStatus,
+  type ProbeFileResult,
   probeVideosSettled,
   ToolchainLive,
-  type BatchConvertOptions,
-  type BatchConvertResult,
-  type ProbeFileResult,
 } from "@postkit/media";
 import {
   POSTKIT_EVENT_CHANNEL,
@@ -19,18 +20,18 @@ import {
   type PostkitEventPayload,
   type PostkitRequestName,
 } from "@postkit/media/rpc";
-import { electronApp, is, optimizer } from "@electron-toolkit/utils";
+import { Cause, Effect, Exit, Fiber } from "effect";
+import type { Cause as EffectCause, Exit as EffectExit, Fiber as EffectFiber } from "effect";
 import {
   app,
   BrowserWindow,
   dialog,
   ipcMain,
+  Menu,
   Notification,
-  shell,
   type OpenDialogOptions,
+  shell,
 } from "electron";
-import { Cause, Effect, Exit, Fiber } from "effect";
-import type { Cause as EffectCause, Exit as EffectExit, Fiber as EffectFiber } from "effect";
 
 import icon from "../../resources/icon.png?asset";
 import { createElectronUpdaterBackend } from "./electron-updater.js";
@@ -275,8 +276,32 @@ function createWindow(): void {
     webPreferences: {
       preload: join(__dirname, "../preload/index.js"),
       sandbox: true,
+      devTools: is.dev,
     },
   });
+
+  if (!is.dev) {
+    if (process.platform !== "darwin") {
+      window.setMenuBarVisibility(false);
+      window.removeMenu();
+    }
+    window.webContents.on("before-input-event", (event, input) => {
+      if (input.type !== "keyDown") return;
+      const key = input.key.toLowerCase();
+      const mod = input.control || input.meta;
+      const isReload = key === "f5" || (mod && key === "r");
+      const isInspect =
+        key === "f12" ||
+        (mod && input.shift && (key === "i" || key === "j" || key === "c")) ||
+        (input.meta && input.alt && (key === "i" || key === "j" || key === "c")) ||
+        (mod && key === "u");
+      const isZoom = mod && (key === "0" || key === "+" || key === "=" || key === "-");
+
+      if (isReload || isInspect || isZoom) {
+        event.preventDefault();
+      }
+    });
+  }
 
   mainWindow = window;
 
@@ -320,58 +345,86 @@ function createWindow(): void {
   }
 }
 
-void app.whenReady().then(() => {
-  electronApp.setAppUserModelId("com.postkit.app");
+const hasSingleInstanceLock = app.requestSingleInstanceLock();
 
-  app.on("browser-window-created", (_event, window) => {
-    optimizer.watchWindowShortcuts(window);
-  });
-
-  updaterController = createAppUpdaterController({
-    updater: createElectronUpdaterBackend(),
-    hasActiveJobs: () => activeJobs.size > 0,
-    onStateChange: (nextState) => {
-      sendEvent("appUpdateState", nextState);
-    },
-  });
-  const controller = updaterController;
-
-  registerIpcHandlers(controller);
-
-  // Pre-warm toolchain & hardware probe immediately so UI status resolves right away.
-  void Effect.runPromise(getToolchainStatus()).catch(() => {});
-
-  createWindow();
-
-  void controller.checkForUpdate().catch(() => {});
-  updateCheckTimer = setInterval(() => {
-    if (activeJobs.size === 0 && controller.currentState().phase === "idle") {
-      void controller.checkForUpdate().catch(() => {});
+if (!hasSingleInstanceLock) {
+  app.quit();
+} else {
+  app.on("second-instance", () => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      if (!mainWindow.isVisible()) mainWindow.show();
+      mainWindow.focus();
+      return;
     }
-  }, UPDATE_CHECK_INTERVAL_MS);
-  updateCheckTimer.unref?.();
-
-  app.on("activate", () => {
-    if (BrowserWindow.getAllWindows().length === 0) {
+    if (app.isReady()) {
       createWindow();
     }
   });
-});
 
-app.on("before-quit", () => {
-  cancelAllActiveJobs();
-  updaterController?.dispose();
-  if (updateCheckTimer) {
-    clearInterval(updateCheckTimer);
-    updateCheckTimer = null;
-  }
-});
+  void app.whenReady().then(() => {
+    electronApp.setAppUserModelId("com.postkit.app");
 
-app.on("window-all-closed", () => {
-  if (process.platform !== "darwin") {
-    app.quit();
-  }
-});
+    if (!is.dev) {
+      if (process.platform === "darwin") {
+        Menu.setApplicationMenu(
+          Menu.buildFromTemplate([{ role: "appMenu" }, { role: "editMenu" }]),
+        );
+      } else {
+        Menu.setApplicationMenu(null);
+      }
+    }
 
-process.on("SIGINT", cancelAllActiveJobs);
-process.on("SIGTERM", cancelAllActiveJobs);
+    app.on("browser-window-created", (_event, window) => {
+      optimizer.watchWindowShortcuts(window);
+    });
+
+    updaterController = createAppUpdaterController({
+      updater: createElectronUpdaterBackend(),
+      hasActiveJobs: () => activeJobs.size > 0,
+      onStateChange: (nextState) => {
+        sendEvent("appUpdateState", nextState);
+      },
+    });
+    const controller = updaterController;
+
+    registerIpcHandlers(controller);
+
+    // Pre-warm toolchain & hardware probe immediately so UI status resolves right away.
+    void Effect.runPromise(getToolchainStatus()).catch(() => {});
+
+    createWindow();
+
+    void controller.checkForUpdate().catch(() => {});
+    updateCheckTimer = setInterval(() => {
+      if (activeJobs.size === 0 && controller.currentState().phase === "idle") {
+        void controller.checkForUpdate().catch(() => {});
+      }
+    }, UPDATE_CHECK_INTERVAL_MS);
+    updateCheckTimer.unref?.();
+
+    app.on("activate", () => {
+      if (BrowserWindow.getAllWindows().length === 0) {
+        createWindow();
+      }
+    });
+  });
+
+  app.on("before-quit", () => {
+    cancelAllActiveJobs();
+    updaterController?.dispose();
+    if (updateCheckTimer) {
+      clearInterval(updateCheckTimer);
+      updateCheckTimer = null;
+    }
+  });
+
+  app.on("window-all-closed", () => {
+    if (process.platform !== "darwin") {
+      app.quit();
+    }
+  });
+
+  process.on("SIGINT", cancelAllActiveJobs);
+  process.on("SIGTERM", cancelAllActiveJobs);
+}

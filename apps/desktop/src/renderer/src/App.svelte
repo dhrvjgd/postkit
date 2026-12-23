@@ -33,7 +33,6 @@
   import { ModeWatcher } from "mode-watcher";
   import { onMount } from "svelte";
 
-  import faviconUrl from "./assets/favicon.svg";
   import { Attachment } from "#lib/components/ui/attachment/index.js";
   import { Button } from "#lib/components/ui/button/index.js";
   import { Input } from "#lib/components/ui/input/index.js";
@@ -45,6 +44,8 @@
     isDesktopRuntime,
     onRpcMessage,
   } from "#lib/rpc.js";
+
+  import faviconUrl from "./assets/favicon.svg";
 
   interface ItemConfig {
     format: OutputFormat;
@@ -199,9 +200,7 @@
   function normalizePathKey(filePath: string): string {
     const normalized = filePath.replace(/\\/g, "/");
     const isWindowsPath =
-      desktopPlatform === "windows" ||
-      /^[A-Za-z]:\//.test(normalized) ||
-      filePath.includes("\\");
+      desktopPlatform === "windows" || /^[A-Za-z]:\//.test(normalized) || filePath.includes("\\");
     return isWindowsPath ? normalized.toLowerCase() : normalized;
   }
 
@@ -905,9 +904,7 @@
             ? ` · v${updateState.availableVersion}`
             : ""}
         </p>
-        <p class="text-muted-foreground text-xs">
-          A new version of PostKit is ready to install.
-        </p>
+        <p class="text-muted-foreground text-xs">A new version of PostKit is ready to install.</p>
       </div>
       <Button disabled={Boolean(activeJobId) || isUpdating} onclick={handleStartUpdate}>
         <HugeiconsIcon icon={Download01Icon} size={14} />
@@ -922,8 +919,7 @@
     >
       <HugeiconsIcon icon={AlertCircleIcon} size={15} />
       <span
-        >Previewing outside the desktop app. File dialogs and FFmpeg run inside the desktop
-        shell.</span
+        >Previewing outside the desktop app. File dialogs and FFmpeg run inside the desktop shell.</span
       >
     </div>
   {/if}
@@ -1097,21 +1093,27 @@
 
       <div class="flex flex-col gap-2">
         {#each queue as item (item.id)}
-          {@const noticeText =
+          {const noticeText = $derived(
             !item.media.isHdr && !activeJobId && item.status !== "completed"
               ? `Not HDR (${item.media.colorPrimaries}/${item.media.colorTransfer}) — will normalize to standard SDR.`
-              : null}
-          {@const itemErrorText =
-            item.status === "failed" ? (item.error ?? "Conversion failed") : null}
-          {@const infoVisible = isBatch
-            ? Boolean(expandedInfoIds[item.id])
-            : !collapsedInfoIds[item.id]}
-          {@const showItemProgress =
+              : null,
+          )}
+          {const itemErrorText = $derived(
+            item.status === "failed" ? (item.error ?? "Conversion failed") : null,
+          )}
+          {const infoVisible = $derived(
+            isBatch ? Boolean(expandedInfoIds[item.id]) : !collapsedInfoIds[item.id],
+          )}
+          {const showItemProgress = $derived(
             Boolean(activeJobId) &&
-            (item.status === "running" || (!isBatch && item.status === "queued"))}
-          {@const showSingleCompleted =
-            !isBatch && Boolean(batchResult) && item.status === "completed" && Boolean(item.result)}
-          {@const showSingleFailed = !isBatch && Boolean(batchResult) && item.status === "failed"}
+              (item.status === "running" || (!isBatch && item.status === "queued")),
+          )}
+          {const showSingleCompleted = $derived(
+            !isBatch && Boolean(batchResult) && item.status === "completed" && Boolean(item.result),
+          )}
+          {const showSingleFailed = $derived(
+            !isBatch && Boolean(batchResult) && item.status === "failed",
+          )}
           {#snippet itemFooter()}
             <div class="flex w-full flex-col gap-2">
               {#if infoVisible}
@@ -1148,7 +1150,7 @@
                 </p>
               {/if}
               {#if showItemProgress}
-                {@const p = item.progress}
+                {const p = $derived(item.progress)}
                 <div class="flex flex-col gap-2.5 pt-0.5">
                   <div class="bg-secondary mx-1 h-1.5 overflow-hidden rounded-full">
                     <div
@@ -1197,7 +1199,7 @@
                 </div>
               {/if}
               {#if showSingleCompleted && item.result}
-                {@const res = item.result}
+                {const res = $derived(item.result)}
                 <div class="flex flex-col gap-2 pt-0.5">
                   <p
                     class="text-muted-foreground truncate font-mono text-[11px]"
@@ -1498,10 +1500,11 @@
                   class="text-xs"
                 />
                 {#each toolchain?.hardwareEncoders ?? [] as hw}
-                  {@const supported =
+                  {const supported = $derived(
                     selectedItem.codec !== "prores" &&
-                    (selectedItem.quality !== "lossless" || hw.backend === "nvenc") &&
-                    (selectedItem.codec === "h265" ? Boolean(hw.h265) : Boolean(hw.h264))}
+                      (selectedItem.quality !== "lossless" || hw.backend === "nvenc") &&
+                      (selectedItem.codec === "h265" ? Boolean(hw.h265) : Boolean(hw.h264)),
+                  )}
                   <Select.Item
                     value={hw.backend}
                     label={`${hw.vendor}${hw.gpuName ? ` · ${hw.gpuName}` : ""}`}
@@ -1646,8 +1649,8 @@
       </div>
 
       {#if updateState?.phase !== "error"}
-        {@const hasPercent = updateState?.percent !== undefined}
-        {@const pct = Math.min(100, Math.max(0, updateState?.percent ?? 0))}
+        {const hasPercent = $derived(updateState?.percent !== undefined)}
+        {const pct = $derived(Math.min(100, Math.max(0, updateState?.percent ?? 0)))}
         <div class="flex flex-col gap-2">
           <div class="bg-secondary h-1.5 w-full overflow-hidden rounded-full">
             {#if hasPercent || updateState?.phase === "installing"}

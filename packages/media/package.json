@@ -8,7 +8,8 @@
     "./rpc": "./src/rpc.ts"
   },
   "scripts": {
-    "check-types": "tsrs --noEmit",
+    "check-types": "bun check --noEmit -p tsconfig.json",
+    "test": "bun test src/media.test.ts",
     "ffmpeg:install": "bun run src/install-cli.ts"
   },
   "dependencies": {
@@ -16,6 +17,7 @@
   },
   "devDependencies": {
     "@types/bun": "latest",
+    "@types/node": "catalog:",
     "typescript": "catalog:"
   }
 }

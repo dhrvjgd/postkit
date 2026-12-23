@@ -1,10 +1,24 @@
-import { chmod, copyFile, mkdir, mkdtemp, readdir, rename, rm, stat } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import {
+  chmod,
+  copyFile,
+  mkdir,
+  mkdtemp,
+  open,
+  readdir,
+  readFile,
+  rename,
+  rm,
+  stat,
+  writeFile,
+} from "node:fs/promises";
 import { cpus, homedir, tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 
 import { Context, Effect, Layer, Schedule } from "effect";
 
 import { ToolchainError } from "./errors.js";
+import { runProcess, runProcessExitCode, which } from "./process.js";
 import type {
   HardwareBackend,
   HardwareEncoderInfo,
@@ -102,12 +116,7 @@ async function isRunnableBinary(filePath: string): Promise<boolean> {
   try {
     const info = await stat(filePath);
     if (!info.isFile()) return false;
-    const proc = Bun.spawn([filePath, "-version"], {
-      stdout: "ignore",
-      stderr: "ignore",
-      windowsHide: true,
-    });
-    return (await proc.exited) === 0;
+    return (await runProcessExitCode(filePath, ["-version"])) === 0;
   } catch {
     return false;
   }
@@ -130,18 +139,10 @@ async function findBinaryRecursive(dir: string, targetName: string): Promise<str
 
 async function extractArchive(archivePath: string, destDir: string): Promise<void> {
   if (process.platform === "win32" && !archivePath.endsWith(".tar.xz")) {
-    const systemTar = join(
-      process.env["SystemRoot"] || "C:\\Windows",
-      "System32",
-      "tar.exe",
-    );
+    const systemTar = join(process.env["SystemRoot"] || "C:\\Windows", "System32", "tar.exe");
     try {
-      const tarProc = Bun.spawn([systemTar, "-xf", archivePath, "-C", destDir], {
-        stdout: "pipe",
-        stderr: "pipe",
-        windowsHide: true,
-      });
-      if ((await tarProc.exited) === 0) {
+      const tarResult = await runProcess(systemTar, ["-xf", archivePath, "-C", destDir]);
+      if (tarResult.exitCode === 0) {
         return;
       }
     } catch {
@@ -154,37 +155,39 @@ async function extractArchive(archivePath: string, destDir: string): Promise<voi
       `[System.IO.Compression.ZipFile]::ExtractToDirectory('${archivePath.replace(/'/g, "''")}', '${destDir.replace(/'/g, "''")}')`,
     ].join("; ");
     const encoded = Buffer.from(psScript, "utf16le").toString("base64");
-    const psProc = Bun.spawn(
-      ["powershell", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
-      { stdout: "pipe", stderr: "pipe", windowsHide: true },
-    );
-    const exitCode = await psProc.exited;
-    if (exitCode !== 0) {
-      const stderr = await new Response(psProc.stderr).text();
+    const psResult = await runProcess("powershell", [
+      "-NoProfile",
+      "-NonInteractive",
+      "-EncodedCommand",
+      encoded,
+    ]);
+    if (psResult.exitCode !== 0) {
       throw new ToolchainError({
         reason: "extract-failed",
-        message: `Failed to extract ${basename(archivePath)}: ${stderr.trim() || `exit ${exitCode}`}`,
+        message: `Failed to extract ${basename(archivePath)}: ${psResult.stderr.trim() || `exit ${psResult.exitCode}`}`,
       });
     }
     return;
   }
 
-  let cmd: string[];
+  let command: string;
+  let args: string[];
   if (archivePath.endsWith(".tar.xz")) {
-    cmd = ["tar", "-xJf", archivePath, "-C", destDir];
-  } else if (Bun.which("unzip")) {
-    cmd = ["unzip", "-q", "-o", archivePath, "-d", destDir];
+    command = "tar";
+    args = ["-xJf", archivePath, "-C", destDir];
+  } else if (which("unzip")) {
+    command = "unzip";
+    args = ["-q", "-o", archivePath, "-d", destDir];
   } else {
-    cmd = ["tar", "-xf", archivePath, "-C", destDir];
+    command = "tar";
+    args = ["-xf", archivePath, "-C", destDir];
   }
 
-  const proc = Bun.spawn(cmd, { stdout: "pipe", stderr: "pipe", windowsHide: true });
-  const exitCode = await proc.exited;
-  if (exitCode !== 0) {
-    const stderr = await new Response(proc.stderr).text();
+  const result = await runProcess(command, args);
+  if (result.exitCode !== 0) {
     throw new ToolchainError({
       reason: "extract-failed",
-      message: `Failed to extract ${basename(archivePath)}: ${stderr.trim() || `exit ${exitCode}`}`,
+      message: `Failed to extract ${basename(archivePath)}: ${result.stderr.trim() || `exit ${result.exitCode}`}`,
     });
   }
 }
@@ -211,8 +214,8 @@ async function downloadFileWithProgress(
   }
 
   const totalBytes = Number(response.headers.get("content-length")) || spec.expectedSize || 0;
-  const hasher = new Bun.CryptoHasher("sha256");
-  const writer = Bun.file(destPath).writer();
+  const hasher = createHash("sha256");
+  const fileHandle = await open(destPath, "w");
   const reader = response.body.getReader();
 
   let received = 0;
@@ -224,7 +227,11 @@ async function downloadFileWithProgress(
       if (done) break;
       if (value) {
         hasher.update(value);
-        writer.write(value);
+        let offset = 0;
+        while (offset < value.byteLength) {
+          const { bytesWritten } = await fileHandle.write(value, offset, value.byteLength - offset);
+          offset += bytesWritten;
+        }
         received += value.byteLength;
         if (totalBytes > 0) {
           const percent = Math.min(99, Math.round((received / totalBytes) * 100));
@@ -239,19 +246,15 @@ async function downloadFileWithProgress(
         }
       }
     }
-    await writer.end();
   } catch (cause) {
-    try {
-      await writer.end();
-    } catch {
-      // ignore cleanup close errors
-    }
+    await fileHandle.close().catch(() => {});
     throw new ToolchainError({
       reason: "download-failed",
       message: `Interrupted while downloading ${spec.archiveName}`,
       cause,
     });
   }
+  await fileHandle.close();
 
   onProgress?.({
     stage: "verifying",
@@ -305,7 +308,7 @@ async function readDiskProbeCache(ffmpegPath: string): Promise<DiskProbeCache | 
   if (process.env["POSTKIT_DISABLE_PROBE_CACHE"] === "1") return null;
   try {
     const [raw, binStat, renderNodes] = await Promise.all([
-      Bun.file(resolveProbeCachePath()).text(),
+      readFile(resolveProbeCachePath(), "utf8"),
       stat(ffmpegPath),
       findVaapiRenderNodes(),
     ]);
@@ -349,7 +352,7 @@ async function writeDiskProbeCache(entry: {
       hardwareEncoders: entry.hardwareEncoders,
       gpuName: entry.gpuName,
     };
-    await Bun.write(cachePath, JSON.stringify(payload));
+    await writeFile(cachePath, JSON.stringify(payload), "utf8");
   } catch {
     // non-fatal cache write error
   }
@@ -373,13 +376,10 @@ export function getCpuDisplayName(): string {
 
 async function runCommandText(cmd: string[]): Promise<string | null> {
   try {
-    const proc = Bun.spawn(cmd, {
-      stdout: "pipe",
-      stderr: "ignore",
-      windowsHide: true,
-    });
-    const [stdout, code] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
-    return code === 0 ? stdout.trim() : null;
+    const [command, ...args] = cmd;
+    if (!command) return null;
+    const result = await runProcess(command, args, { captureStdout: true, captureStderr: false });
+    return result.exitCode === 0 ? result.stdout.trim() : null;
   } catch {
     return null;
   }
@@ -463,7 +463,7 @@ async function detectGpuNameForVendor(vendor: HardwareVendor | null): Promise<st
 async function resolveVaapiVendor(renderNode: string): Promise<HardwareVendor> {
   try {
     const nodeName = basename(renderNode);
-    const vendorHex = (await Bun.file(`/sys/class/drm/${nodeName}/device/vendor`).text())
+    const vendorHex = (await readFile(`/sys/class/drm/${nodeName}/device/vendor`, "utf8"))
       .trim()
       .toLowerCase();
     if (vendorHex === "0x8086") return "Intel";
@@ -517,12 +517,7 @@ async function probeSingleEncoder(
           "-",
         ];
 
-    const proc = Bun.spawn(args, {
-      stdout: "ignore",
-      stderr: "ignore",
-      windowsHide: true,
-    });
-    return (await proc.exited) === 0;
+    return (await runProcessExitCode(args[0]!, args.slice(1))) === 0;
   } catch {
     return false;
   }
@@ -530,15 +525,13 @@ async function probeSingleEncoder(
 
 async function listAvailableEncoders(ffmpegPath: string): Promise<Set<string>> {
   try {
-    const proc = Bun.spawn([ffmpegPath, "-hide_banner", "-encoders"], {
-      stdout: "pipe",
-      stderr: "ignore",
-      windowsHide: true,
+    const result = await runProcess(ffmpegPath, ["-hide_banner", "-encoders"], {
+      captureStdout: true,
+      captureStderr: false,
     });
-    const [stdout, code] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
-    if (code !== 0) return new Set();
+    if (result.exitCode !== 0) return new Set();
     const names = new Set<string>();
-    for (const line of stdout.split(/\r?\n/)) {
+    for (const line of result.stdout.split(/\r?\n/)) {
       const match = /^\s*V\S*\s+(\S+)/.exec(line);
       if (match?.[1]) names.add(match[1]);
     }
@@ -688,9 +681,8 @@ export const checkLibplaceboSupport = (ffmpegPath: string): Effect.Effect<boolea
     if (cached !== undefined) return cached;
 
     try {
-      const proc = Bun.spawn(
-        [
-          ffmpegPath,
+      const ok =
+        (await runProcessExitCode(ffmpegPath, [
           "-v",
           "error",
           "-f",
@@ -702,10 +694,7 @@ export const checkLibplaceboSupport = (ffmpegPath: string): Effect.Effect<boolea
           "-f",
           "null",
           "-",
-        ],
-        { stdout: "ignore", stderr: "ignore", windowsHide: true },
-      );
-      const ok = (await proc.exited) === 0;
+        ])) === 0;
       libplaceboCache.set(ffmpegPath, ok);
       return ok;
     } catch {
@@ -723,8 +712,8 @@ export const resolveExistingToolchain = (): Effect.Effect<ToolchainPaths | null,
     const envFfprobe = process.env["POSTKIT_FFPROBE_PATH"]?.trim();
 
     if (envFfmpeg || envFfprobe) {
-      const ffmpegPath = envFfmpeg ?? Bun.which("ffmpeg") ?? "";
-      const ffprobePath = envFfprobe ?? Bun.which("ffprobe") ?? "";
+      const ffmpegPath = envFfmpeg ?? which("ffmpeg") ?? "";
+      const ffprobePath = envFfprobe ?? which("ffprobe") ?? "";
       const [okFfmpeg, okFfprobe] = yield* Effect.promise(() =>
         Promise.all([isRunnableBinary(ffmpegPath), isRunnableBinary(ffprobePath)]),
       );
@@ -752,8 +741,8 @@ export const resolveExistingToolchain = (): Effect.Effect<ToolchainPaths | null,
     }
 
     if (process.env["POSTKIT_FORCE_MANAGED_FFMPEG"] !== "1") {
-      const sysFfmpeg = Bun.which("ffmpeg");
-      const sysFfprobe = Bun.which("ffprobe");
+      const sysFfmpeg = which("ffmpeg");
+      const sysFfprobe = which("ffprobe");
       if (sysFfmpeg && sysFfprobe) {
         const [okSysFfmpeg, okSysFfprobe] = yield* Effect.promise(() =>
           Promise.all([isRunnableBinary(sysFfmpeg), isRunnableBinary(sysFfprobe)]),

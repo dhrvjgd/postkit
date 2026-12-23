@@ -1,7 +1,6 @@
-.cottontail-tmp/
-.hutch/
-node_modules/
-build/
-dist/
-artifacts/
-*.tsbuildinfo
+node_modules
+dist
+out
+.DS_Store
+.eslintcache
+*.log*

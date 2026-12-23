@@ -4,6 +4,7 @@ import { basename, extname } from "node:path";
 import { Effect } from "effect";
 
 import { ProbeError, type ToolchainError } from "./errors.js";
+import { readStreamToString, spawnProcess } from "./process.js";
 import { ToolchainService } from "./toolchain.js";
 import type { HdrType, MediaInfo, ProbeFileResult } from "./types.js";
 
@@ -313,40 +314,17 @@ export const probeVideo = (
 
     const procResult = yield* Effect.tryPromise({
       try: async (signal) => {
-        const proc = Bun.spawn(
-          [
-            ffprobePath,
-            "-v",
-            "quiet",
-            "-print_format",
-            "json",
-            "-show_format",
-            "-show_streams",
-            filePath,
-          ],
-          { stdout: "pipe", stderr: "pipe", windowsHide: true },
+        const proc = spawnProcess(
+          ffprobePath,
+          ["-v", "quiet", "-print_format", "json", "-show_format", "-show_streams", filePath],
+          { stdout: "pipe", stderr: "pipe", signal },
         );
-        const onAbort = () => {
-          if (proc.exitCode === null) {
-            if (process.platform === "win32") proc.kill();
-            else proc.kill("SIGKILL");
-          }
-        };
-        if (signal.aborted) {
-          onAbort();
-        } else {
-          signal.addEventListener("abort", onAbort, { once: true });
-        }
-        try {
-          const [stdout, stderr, exitCode] = await Promise.all([
-            new Response(proc.stdout).text(),
-            new Response(proc.stderr).text(),
-            proc.exited,
-          ]);
-          return { stdout, stderr, exitCode };
-        } finally {
-          signal.removeEventListener("abort", onAbort);
-        }
+        const [stdout, stderr, exitCode] = await Promise.all([
+          readStreamToString(proc.stdout),
+          readStreamToString(proc.stderr),
+          proc.exited,
+        ]);
+        return { stdout, stderr, exitCode };
       },
       catch: (cause) =>
         new ProbeError({

@@ -1,0 +1,42 @@
+appId: com.postkit.app
+productName: PostKit
+directories:
+  buildResources: build
+  output: dist
+files:
+  - "!src/**/*"
+  - "!electron.vite.config.{js,ts,mjs,cjs}"
+  - "!{dev-app-update.yml,CHANGELOG.md,README.md}"
+  - "!{.env,.env.*}"
+  - "!{tsconfig.json,tsconfig.node.json,tsconfig.web.json}"
+asarUnpack:
+  - resources/**
+win:
+  executableName: postkit
+  target:
+    - nsis
+nsis:
+  artifactName: PostKit-${version}-setup.${ext}
+  shortcutName: ${productName}
+  uninstallDisplayName: ${productName}
+  createDesktopShortcut: always
+mac:
+  entitlementsInherit: build/entitlements.mac.plist
+  notarize: false
+dmg:
+  artifactName: PostKit-${version}.${ext}
+linux:
+  executableName: postkit
+  target:
+    - AppImage
+    - deb
+  maintainer: dhrvjgd.tech
+  category: Utility
+appImage:
+  artifactName: PostKit-${version}.${ext}
+deb:
+  artifactName: PostKit-${version}.${ext}
+npmRebuild: false
+publish:
+  provider: generic
+  url: https://github.com/dhrvjgd/postkit/releases/latest/download

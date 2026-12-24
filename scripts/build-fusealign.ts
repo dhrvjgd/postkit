@@ -1,4 +1,14 @@
-import { chmod, cp, mkdir, mkdtemp, readdir, rm, stat } from "node:fs/promises";
+import {
+  chmod,
+  cp,
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  rm,
+  stat,
+  writeFile,
+} from "node:fs/promises";
 import { cpus, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -80,6 +90,23 @@ try {
   ]);
   if (code !== 0) {
     throw new Error(`git clone failed with exit code ${code}`);
+  }
+
+  // Upstream vad.cpp and resample.cpp include Linux-only <sched.h> for sched_getaffinity().
+  // Guard both with __linux__ so Windows (MSVC) and macOS fall back to hardware_concurrency().
+  for (const rel of ["ggml/src/vad.cpp", "ggml/src/resample.cpp"]) {
+    const filePath = join(cloneDir, rel);
+    const src = await readFile(filePath, "utf8");
+    const patched = src
+      .replace("#include <sched.h>", "#if defined(__linux__)\n#include <sched.h>\n#endif")
+      .replace(
+        /cpu_set_t set;\s*\n\s*int n = 0;\s*\n\s*if \(sched_getaffinity\(0, sizeof\(set\), &set\) == 0\) \{\s*\n\s*n = CPU_COUNT\(&set\);\s*\n\s*\}/,
+        "int n = 0;\n#if defined(__linux__)\n    cpu_set_t set;\n    if (sched_getaffinity(0, sizeof(set), &set) == 0) {\n        n = CPU_COUNT(&set);\n    }\n#endif",
+      );
+    if (patched !== src) {
+      await writeFile(filePath, patched, "utf8");
+      console.log(`Patched ${rel} for cross-platform sched.h compatibility`);
+    }
   }
 
   code = await run("cmake", [

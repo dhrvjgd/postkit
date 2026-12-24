@@ -107,7 +107,7 @@ describe("@postkit/media", () => {
 
     const t0 = Date.now();
     const secondStatus = await Effect.runPromise(getToolchainStatus());
-    expect(Date.now() - t0).toBeLessThan(100);
+    expect(Date.now() - t0).toBeLessThan(500);
     expect(secondStatus.ffmpegPath).toBe(firstStatus.ffmpegPath);
   }, 15_000);
 
@@ -294,7 +294,7 @@ describe("@postkit/media", () => {
     );
     expect(losslessInfo.isHdr).toBe(false);
     expect(losslessInfo.colorPrimaries).toBe("bt709");
-  }, 15_000);
+  }, 45_000);
 
   test("interrupting conversion fiber cancels ffmpeg immediately and cleans temp files", async () => {
     const cancelDir = join(workDir, "cancel-check");

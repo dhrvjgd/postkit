@@ -5,12 +5,18 @@ directories:
   output: dist
 files:
   - "!src/**/*"
+  - "!resources/fusealign/**/*"
   - "!electron.vite.config.{js,ts,mjs,cjs}"
   - "!{dev-app-update.yml,CHANGELOG.md,README.md}"
   - "!{.env,.env.*}"
   - "!{tsconfig.json,tsconfig.node.json,tsconfig.web.json}"
 asarUnpack:
   - resources/**
+extraResources:
+  - from: resources/fusealign/${os}-${arch}
+    to: fusealign
+    filter:
+      - "**/*"
 win:
   executableName: postkit
   target:

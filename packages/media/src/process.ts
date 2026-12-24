@@ -15,6 +15,7 @@ export interface SpawnProcessOptions {
   readonly stdout?: "pipe" | "ignore";
   readonly stderr?: "pipe" | "ignore";
   readonly signal?: AbortSignal;
+  readonly env?: NodeJS.ProcessEnv;
 }
 
 export interface ProcessResult {
@@ -93,6 +94,7 @@ export function spawnProcess(
   const spawnOptions: SpawnOptions = {
     stdio: ["ignore", options.stdout ?? "pipe", options.stderr ?? "pipe"],
     windowsHide: true,
+    ...(options.env ? { env: options.env } : {}),
   };
 
   const child = spawn(command, [...args], spawnOptions);
@@ -174,12 +176,14 @@ export async function runProcess(
     readonly captureStdout?: boolean;
     readonly captureStderr?: boolean;
     readonly signal?: AbortSignal;
+    readonly env?: NodeJS.ProcessEnv;
   } = {},
 ): Promise<ProcessResult> {
   const proc = spawnProcess(command, args, {
     stdout: options.captureStdout === false ? "ignore" : "pipe",
     stderr: options.captureStderr === false ? "ignore" : "pipe",
     signal: options.signal,
+    env: options.env,
   });
 
   const [stdout, stderr, exitCode] = await Promise.all([

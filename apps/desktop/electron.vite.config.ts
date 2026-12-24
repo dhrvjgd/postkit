@@ -10,6 +10,12 @@ export default defineConfig({
       externalizeDeps: {
         exclude: ["@postkit/media", "effect"],
       },
+      rollupOptions: {
+        input: {
+          index: path.resolve(import.meta.dirname, "src/main/index.ts"),
+          "separate-worker": path.resolve(import.meta.dirname, "src/main/separate-worker.ts"),
+        },
+      },
     },
   },
   preload: {

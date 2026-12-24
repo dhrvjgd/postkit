@@ -54,6 +54,7 @@ jobs:
         run: |
           bun test apps/desktop/src/main/updater.test.ts
           bun test packages/media/src/media.test.ts
+          bun test packages/media/src/tools.test.ts
 
       - name: Resolve release metadata
         id: meta
@@ -75,6 +76,16 @@ jobs:
           $pkg = Get-Content $pkgPath -Raw | ConvertFrom-Json
           $pkg.version = $env:POSTKIT_APP_VERSION
           $pkg | ConvertTo-Json -Depth 10 | Set-Content $pkgPath -Encoding utf8
+
+      - name: Cache FuseAlign CLI
+        uses: actions/cache@v6
+        with:
+          path: apps/desktop/resources/fusealign/win-x64
+          key: fusealign-${{ runner.os }}-x64-${{ hashFiles('scripts/build-fusealign.ts') }}
+
+      - name: Build FuseAlign CLI
+        shell: pwsh
+        run: bun run fusealign:build --if-missing
 
       - name: Build Windows desktop app
         shell: pwsh

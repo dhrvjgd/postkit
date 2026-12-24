@@ -4,3 +4,6 @@ export * from "./rpc.js";
 export * from "./toolchain.js";
 export * from "./probe.js";
 export * from "./convert.js";
+export * from "./align.js";
+export * from "./transcribe.js";
+export * from "./separate.js";

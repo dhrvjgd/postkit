@@ -1,9 +1,9 @@
 {
   "name": "@postkit/desktop",
   "version": "0.1.4",
-  "description": "HDR to SDR video converter",
+  "description": "Local post-production toolkit for video editors",
   "homepage": "https://github.com/dhrvjgd/postkit",
-  "author": "dhrvjgd.tech",
+  "author": "Dhruv Jangid",
   "main": "./out/main/index.js",
   "scripts": {
     "format": "bun fmt",

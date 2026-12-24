@@ -21,7 +21,7 @@
       "tailwindcss": "^4.3.5",
       "tw-animate-css": "^1.5.0",
       "typescript": "npm:tsrs@latest",
-      "vite": "^8.4.5"
+      "vite": "^8.4.6"
     },
     "catalogs": {
       "typescript6": {
@@ -34,6 +34,7 @@
     "build:desktop": "bun run -F @postkit/desktop build",
     "dev": "bun run -F @postkit/desktop dev",
     "ffmpeg:install": "bun run packages/media/src/install-cli.ts",
+    "fusealign:build": "bun run scripts/build-fusealign.ts",
     "lint": "bun lint --no-script apps",
     "format": "bun fmt",
     "check-types": "bun run -F '*' --if-present check-types",

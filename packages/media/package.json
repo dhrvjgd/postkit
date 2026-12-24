@@ -9,7 +9,7 @@
   },
   "scripts": {
     "check-types": "bun check --noEmit -p tsconfig.json",
-    "test": "bun test src/media.test.ts",
+    "test": "bun test src/",
     "ffmpeg:install": "bun run src/install-cli.ts"
   },
   "dependencies": {

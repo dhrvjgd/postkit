@@ -1,3 +1,7 @@
+export type ToolId = "hdr-to-sdr" | "vocal-separator" | "transcribe";
+
+export type MediaKind = "video" | "audio";
+
 export type OutputFormat = "mp4" | "mkv" | "mov";
 
 export type VideoCodec = "h264" | "h265" | "prores";
@@ -27,6 +31,7 @@ export interface HardwareEncoderInfo {
 }
 
 export interface MediaInfo {
+  mediaKind?: MediaKind;
   filePath: string;
   fileName: string;
   fileSizeBytes: number;
@@ -147,6 +152,277 @@ export type BatchItemResult =
 
 export interface BatchConvertResult {
   readonly results: BatchItemResult[];
+  readonly completedCount: number;
+  readonly failedCount: number;
+  readonly durationMs: number;
+}
+
+// --- Transcription (whisper.cpp, audio-only extraction) ---
+
+export type WhisperModelId =
+  "large-v3-turbo-q5_0" | "large-v3-q5_0" | "hindi2hinglish-apex-q8_0" | "small" | "base";
+
+export interface WhisperLanguageInfo {
+  readonly code: string;
+  readonly name: string;
+}
+
+export interface WhisperModelInfo {
+  readonly id: WhisperModelId;
+  readonly label: string;
+  readonly description: string;
+  readonly languages: "multilingual" | "english" | "hinglish";
+  readonly languagesLabel: string;
+  readonly supportedLanguages: readonly WhisperLanguageInfo[];
+  readonly supportsTranslation: boolean;
+  readonly forcedLanguage?: string;
+  readonly accuracy: string;
+  readonly speed: string;
+  readonly fileName: string;
+  readonly sizeBytes: number;
+  readonly url: string;
+  readonly installed: boolean;
+  readonly filePath: string;
+}
+
+export type TranscriptOutputFormat = "srt" | "vtt" | "txt" | "json";
+
+export type CaptionMode = "standard" | "short" | "word";
+
+export interface TranscriptWord {
+  readonly word: string;
+  readonly startMs: number;
+  readonly endMs: number;
+}
+
+export type TranscribeDeviceId = "auto" | "gpu" | "cpu";
+
+export interface TranscribeDeviceOption {
+  readonly id: TranscribeDeviceId;
+  readonly label: string;
+  readonly shortLabel: string;
+  readonly kind: "auto" | "gpu" | "cpu";
+  readonly available: boolean;
+  readonly reason?: string;
+}
+
+export interface TranscriptSegment {
+  readonly startMs: number;
+  readonly endMs: number;
+  readonly text: string;
+}
+
+export interface AlignerModelInfo {
+  readonly id: "fusealign-v2-q8_0";
+  readonly label: string;
+  readonly fileName: string;
+  readonly sizeBytes: number;
+  readonly url: string;
+  readonly installed: boolean;
+  readonly filePath: string;
+  readonly binaryReady: boolean;
+  readonly binaryPath?: string;
+  readonly buildToolsAvailable: boolean;
+}
+
+export interface TranscribeStatus {
+  readonly ready: boolean;
+  readonly binaryReady: boolean;
+  readonly binarySource?: ToolchainSource;
+  readonly binaryPath?: string;
+  readonly autoInstallSupported: boolean;
+  readonly devices: TranscribeDeviceOption[];
+  readonly defaultDevice: TranscribeDeviceId;
+  readonly managedDir: string;
+  readonly modelsDir: string;
+  readonly models: WhisperModelInfo[];
+  readonly aligner?: AlignerModelInfo;
+  readonly error?: string;
+}
+
+export interface TranscribeOptions {
+  readonly inputPath: string;
+  readonly outputDir: string;
+  readonly modelId: WhisperModelId;
+  readonly language: string;
+  readonly formats: readonly TranscriptOutputFormat[];
+  readonly translateToEnglish?: boolean;
+  readonly device?: TranscribeDeviceId;
+  readonly captionMode?: CaptionMode;
+  readonly tightWordSync?: boolean;
+  readonly gapless?: boolean;
+}
+
+export interface TranscribeProgress {
+  readonly stage: "extracting-audio" | "transcribing" | "aligning" | "writing";
+  readonly percent: number;
+  readonly message: string;
+}
+
+export interface TranscribeResult {
+  readonly inputPath: string;
+  readonly outputPaths: Partial<Record<TranscriptOutputFormat, string>>;
+  readonly segments: TranscriptSegment[];
+  readonly words?: TranscriptWord[];
+  readonly captionMode?: CaptionMode;
+  readonly text: string;
+  readonly language: string;
+  readonly durationMs: number;
+  readonly modelId: WhisperModelId;
+  readonly executionProvider: string;
+  readonly deviceWarning?: string;
+}
+
+export interface ParsedTranscriptFile {
+  readonly filePath: string;
+  readonly fileName: string;
+  readonly format: TranscriptOutputFormat;
+  readonly segments: TranscriptSegment[];
+  readonly words?: TranscriptWord[];
+  readonly captionMode?: CaptionMode;
+  readonly text: string;
+  readonly language?: string;
+}
+
+export interface TranscribeBatchItemInput extends TranscribeOptions {
+  readonly id: string;
+}
+
+export interface BatchTranscribeOptions {
+  readonly items: readonly TranscribeBatchItemInput[];
+}
+
+export type TranscribeBatchItemResult =
+  | {
+      readonly id: string;
+      readonly status: "completed";
+      readonly result: TranscribeResult;
+    }
+  | {
+      readonly id: string;
+      readonly status: "failed";
+      readonly message: string;
+    };
+
+export interface BatchTranscribeResult {
+  readonly results: TranscribeBatchItemResult[];
+  readonly completedCount: number;
+  readonly failedCount: number;
+  readonly durationMs: number;
+}
+
+// --- Vocal Separator (BSRoformer.cpp GGUF) ---
+
+export type SeparationModelId =
+  "bs-roformer-anvuew" | "melband-roformer-deux" | "bs-roformer-sw-6stem";
+
+export type SeparationStemId =
+  "vocals" | "instrumental" | "drums" | "bass" | "guitar" | "piano" | "other";
+
+export type SeparationArchitecture =
+  "bs-roformer-gguf" | "mel-band-roformer-gguf" | "bs-roformer-sw-6stem-gguf";
+
+export interface SeparationModelInfo {
+  readonly id: SeparationModelId;
+  readonly label: string;
+  readonly description: string;
+  readonly bestFor: string;
+  readonly architecture: SeparationArchitecture;
+  readonly stemCount: 2 | 6;
+  readonly modelOutputStems: number;
+  readonly stems: readonly SeparationStemId[];
+  readonly stemsLabel: string;
+  readonly sampleRateLabel: string;
+  readonly fileName: string;
+  readonly sizeBytes: number;
+  readonly url: string;
+  readonly primaryStem: "vocals" | "instrumental";
+  readonly installed: boolean;
+  readonly filePath: string;
+}
+
+export type SeparationMode = "both" | "vocals" | "instrumental";
+
+export type AudioOutputFormat = "wav" | "flac" | "mp3";
+
+export type SeparationDeviceId = "auto" | "gpu" | "cpu";
+
+export interface SeparationDeviceOption {
+  readonly id: SeparationDeviceId;
+  readonly label: string;
+  readonly shortLabel: string;
+  readonly kind: "auto" | "gpu" | "cpu";
+  readonly available: boolean;
+  readonly reason?: string;
+}
+
+export interface VocalSeparatorStatus {
+  readonly ready: boolean;
+  readonly bsRoformerBinaryReady: boolean;
+  readonly bsRoformerBinaryPath?: string;
+  readonly bsRoformerAutoInstallSupported: boolean;
+  readonly executionProviders: string[];
+  readonly devices: SeparationDeviceOption[];
+  readonly defaultDevice: SeparationDeviceId;
+  readonly modelsDir: string;
+  readonly models: SeparationModelInfo[];
+  readonly error?: string;
+}
+
+export interface SeparateOptions {
+  readonly inputPath: string;
+  readonly outputDir: string;
+  readonly modelId: SeparationModelId;
+  readonly mode: SeparationMode;
+  readonly selectedStems?: readonly SeparationStemId[];
+  readonly outputFormat: AudioOutputFormat;
+  readonly device?: SeparationDeviceId;
+  readonly remuxVideoInstrumental?: boolean;
+  readonly remuxVideoDualTrack?: boolean;
+}
+
+export interface SeparateProgress {
+  readonly stage: "decoding" | "loading-model" | "separating" | "encoding" | "remuxing";
+  readonly percent: number;
+  readonly message: string;
+  readonly chunk?: number;
+  readonly totalChunks?: number;
+}
+
+export interface SeparateResult {
+  readonly inputPath: string;
+  readonly vocalsPath: string | null;
+  readonly instrumentalPath: string | null;
+  readonly stemPaths?: Partial<Record<SeparationStemId, string>>;
+  readonly remuxedVideoPath: string | null;
+  readonly durationMs: number;
+  readonly modelId: SeparationModelId;
+  readonly executionProvider: string;
+  readonly deviceWarning?: string;
+}
+
+export interface SeparateBatchItemInput extends SeparateOptions {
+  readonly id: string;
+}
+
+export interface BatchSeparateOptions {
+  readonly items: readonly SeparateBatchItemInput[];
+}
+
+export type SeparateBatchItemResult =
+  | {
+      readonly id: string;
+      readonly status: "completed";
+      readonly result: SeparateResult;
+    }
+  | {
+      readonly id: string;
+      readonly status: "failed";
+      readonly message: string;
+    };
+
+export interface BatchSeparateResult {
+  readonly results: SeparateBatchItemResult[];
   readonly completedCount: number;
   readonly failedCount: number;
   readonly durationMs: number;

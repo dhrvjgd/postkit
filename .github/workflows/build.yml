@@ -1,0 +1,218 @@
+name: Build & Release
+
+on:
+  pull_request:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+jobs:
+  build-windows:
+    name: Build & Package (Windows x64)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        env:
+          GIT_DEFAULT_HASH: sha256
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "latest"
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Typecheck
+        run: bun run check-types
+
+      - name: Cache FFmpeg toolchain
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}\postkit-ffmpeg
+          key: ffmpeg-${{ runner.os }}-${{ hashFiles('packages/media/src/toolchain.ts') }}
+
+      - name: Install FFmpeg toolchain
+        shell: pwsh
+        env:
+          POSTKIT_BIN_DIR: ${{ runner.temp }}\postkit-ffmpeg
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          bun run ffmpeg:install
+          Add-Content -Path $env:GITHUB_PATH -Value $env:POSTKIT_BIN_DIR
+
+      - name: Run tests
+        shell: pwsh
+        run: |
+          bun test apps/desktop/src/main/updater.test.ts
+          bun test packages/media/src/media.test.ts
+          bun test packages/media/src/tools.test.ts
+
+      - name: Resolve release metadata
+        id: meta
+        shell: pwsh
+        run: |
+          $version = ""
+          if ($env:GITHUB_REF_TYPE -eq "tag" -and $env:GITHUB_REF_NAME -match '^v(\d+\.\d+\.\d+(?:[-+].+)?)$') {
+            $version = $Matches[1]
+          }
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "version=$version"
+
+      - name: Sync package version
+        if: steps.meta.outputs.version != ''
+        shell: pwsh
+        env:
+          POSTKIT_APP_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          $pkgPath = "apps/desktop/package.json"
+          $pkg = Get-Content $pkgPath -Raw | ConvertFrom-Json
+          $pkg.version = $env:POSTKIT_APP_VERSION
+          $pkg | ConvertTo-Json -Depth 10 | Set-Content $pkgPath -Encoding utf8
+
+      - name: Cache FuseAlign CLI
+        uses: actions/cache@v6
+        with:
+          path: apps/desktop/resources/fusealign/win-x64
+          key: fusealign-${{ runner.os }}-x64-${{ hashFiles('scripts/build-fusealign.ts') }}
+
+      - name: Build FuseAlign CLI
+        shell: pwsh
+        run: bun run fusealign:build --if-missing
+
+      - name: Build Windows desktop app
+        shell: pwsh
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+        run: bun run -F @postkit/desktop build:win
+
+      - name: List Windows artifacts
+        shell: pwsh
+        run: Get-ChildItem -Recurse apps/desktop/dist | Format-Table Name, Length, FullName
+
+      - name: Upload Windows build artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: postkit-windows-x64
+          path: apps/desktop/dist/**
+          if-no-files-found: error
+
+  build-macos:
+    name: Build & Package (macOS arm64)
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        env:
+          GIT_DEFAULT_HASH: sha256
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "latest"
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Typecheck
+        run: bun run check-types
+
+      - name: Cache FFmpeg toolchain
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/postkit-ffmpeg
+          key: ffmpeg-${{ runner.os }}-${{ hashFiles('packages/media/src/toolchain.ts') }}
+
+      - name: Install FFmpeg toolchain
+        env:
+          POSTKIT_BIN_DIR: ${{ runner.temp }}/postkit-ffmpeg
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          bun run ffmpeg:install
+          echo "$POSTKIT_BIN_DIR" >> "$GITHUB_PATH"
+
+      - name: Run tests
+        run: |
+          bun test apps/desktop/src/main/updater.test.ts
+          bun test packages/media/src/media.test.ts
+          bun test packages/media/src/tools.test.ts
+
+      - name: Resolve release metadata
+        id: meta
+        run: |
+          VERSION=""
+          if [[ "$GITHUB_REF_TYPE" == "tag" && "$GITHUB_REF_NAME" =~ ^v([0-9]+\.[0-9]+\.[0-9]+([-+].+)?)$ ]]; then
+            VERSION="${BASH_REMATCH[1]}"
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Sync package version
+        if: steps.meta.outputs.version != ''
+        env:
+          POSTKIT_APP_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          bun -e '
+            const fs = require("node:fs");
+            const p = "apps/desktop/package.json";
+            const pkg = JSON.parse(fs.readFileSync(p, "utf8"));
+            pkg.version = process.env.POSTKIT_APP_VERSION;
+            fs.writeFileSync(p, JSON.stringify(pkg, null, 2) + "\n");
+          '
+
+      - name: Cache FuseAlign CLI
+        uses: actions/cache@v6
+        with:
+          path: apps/desktop/resources/fusealign/mac-arm64
+          key: fusealign-${{ runner.os }}-arm64-${{ hashFiles('scripts/build-fusealign.ts') }}
+
+      - name: Build FuseAlign CLI
+        run: bun run fusealign:build --if-missing
+
+      - name: Build macOS desktop app
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+        run: bun run -F @postkit/desktop build:mac
+
+      - name: List macOS artifacts
+        run: find apps/desktop/dist -maxdepth 2 -ls
+
+      - name: Upload macOS build artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: postkit-macos-arm64
+          path: apps/desktop/dist/**
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: [build-windows, build-macos]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v7
+        with:
+          path: artifacts
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          files: |
+            artifacts/postkit-windows-x64/*.exe
+            artifacts/postkit-windows-x64/*.blockmap
+            artifacts/postkit-windows-x64/latest.yml
+            artifacts/postkit-macos-arm64/*.dmg
+            artifacts/postkit-macos-arm64/*.blockmap
+            artifacts/postkit-macos-arm64/latest-mac.yml
+          generate_release_notes: true

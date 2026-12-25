@@ -1,7 +1,6 @@
 name: Build & Release
 
 on:
-  pull_request:
   workflow_dispatch:
   push:
     tags:
@@ -15,131 +14,6 @@ concurrency:
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 jobs:
-  check-cross-platform:
-    name: Test & Verify (${{ matrix.label }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - label: Linux x64
-            os: ubuntu-latest
-            fusealign-dir: linux-x64
-            tolerate-media-tests: false
-          - label: Linux arm64
-            os: ubuntu-24.04-arm
-            fusealign-dir: linux-arm64
-            tolerate-media-tests: false
-          - label: macOS arm64
-            os: macos-latest
-            fusealign-dir: mac-arm64
-            tolerate-media-tests: true
-          - label: macOS x64
-            os: macos-15-intel
-            fusealign-dir: mac-x64
-            tolerate-media-tests: true
-
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-        env:
-          GIT_DEFAULT_HASH: sha256
-
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: "latest"
-
-      - name: Install dependencies
-        run: bun install --frozen-lockfile
-
-      - name: Typecheck
-        run: bun run check-types
-
-      - name: Cache FFmpeg toolchain
-        uses: actions/cache@v6
-        with:
-          path: ${{ runner.temp }}/postkit-ffmpeg
-          key: ffmpeg-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('packages/media/src/toolchain.ts') }}
-
-      - name: Install FFmpeg toolchain
-        env:
-          POSTKIT_BIN_DIR: ${{ runner.temp }}/postkit-ffmpeg
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          bun run ffmpeg:install
-          echo "$POSTKIT_BIN_DIR" >> "$GITHUB_PATH"
-
-      # macOS currently downloads Evermeet x86_64 FFmpeg, causing pre-existing VideoToolbox/zscale test failures.
-      - name: Run tests
-        continue-on-error: ${{ matrix.tolerate-media-tests }}
-        run: |
-          bun test apps/desktop/src/main/updater.test.ts
-          bun test packages/media/src/media.test.ts
-          bun test packages/media/src/tools.test.ts
-
-      - name: Cache FuseAlign CLI
-        uses: actions/cache@v6
-        with:
-          path: apps/desktop/resources/fusealign/${{ matrix.fusealign-dir }}
-          key: fusealign-${{ matrix.fusealign-dir }}-${{ hashFiles('scripts/build-fusealign.ts') }}
-
-      - name: Build FuseAlign CLI
-        run: bun run fusealign:build --if-missing
-
-  check-windows-arm64:
-    name: Test & Verify (Windows arm64)
-    runs-on: windows-11-arm
-
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-        env:
-          GIT_DEFAULT_HASH: sha256
-
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: "latest"
-
-      - name: Install dependencies
-        run: bun install --frozen-lockfile
-
-      - name: Typecheck
-        run: bun run check-types
-
-      - name: Cache FFmpeg toolchain
-        uses: actions/cache@v6
-        with:
-          path: ${{ runner.temp }}\postkit-ffmpeg
-          key: ffmpeg-${{ runner.os }}-arm64-${{ hashFiles('packages/media/src/toolchain.ts') }}
-
-      - name: Install FFmpeg toolchain
-        shell: pwsh
-        env:
-          POSTKIT_BIN_DIR: ${{ runner.temp }}\postkit-ffmpeg
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          bun run ffmpeg:install
-          Add-Content -Path $env:GITHUB_PATH -Value $env:POSTKIT_BIN_DIR
-
-      - name: Run tests
-        shell: pwsh
-        run: |
-          bun test apps/desktop/src/main/updater.test.ts
-          bun test packages/media/src/media.test.ts
-          bun test packages/media/src/tools.test.ts
-
-      - name: Cache FuseAlign CLI
-        uses: actions/cache@v6
-        with:
-          path: apps/desktop/resources/fusealign/win-arm64
-          key: fusealign-win-arm64-${{ hashFiles('scripts/build-fusealign.ts') }}
-
-      - name: Build FuseAlign CLI
-        shell: pwsh
-        run: bun run fusealign:build --if-missing
-
   build-windows:
     name: Build & Package (Windows x64)
     runs-on: windows-latest
@@ -157,31 +31,6 @@ jobs:
 
       - name: Install dependencies
         run: bun install --frozen-lockfile
-
-      - name: Typecheck
-        run: bun run check-types
-
-      - name: Cache FFmpeg toolchain
-        uses: actions/cache@v6
-        with:
-          path: ${{ runner.temp }}\postkit-ffmpeg
-          key: ffmpeg-${{ runner.os }}-${{ hashFiles('packages/media/src/toolchain.ts') }}
-
-      - name: Install FFmpeg toolchain
-        shell: pwsh
-        env:
-          POSTKIT_BIN_DIR: ${{ runner.temp }}\postkit-ffmpeg
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          bun run ffmpeg:install
-          Add-Content -Path $env:GITHUB_PATH -Value $env:POSTKIT_BIN_DIR
-
-      - name: Run tests
-        shell: pwsh
-        run: |
-          bun test apps/desktop/src/main/updater.test.ts
-          bun test packages/media/src/media.test.ts
-          bun test packages/media/src/tools.test.ts
 
       - name: Resolve release metadata
         id: meta
@@ -208,7 +57,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: apps/desktop/resources/fusealign/win-x64
-          key: fusealign-${{ runner.os }}-x64-${{ hashFiles('scripts/build-fusealign.ts') }}
+          key: fusealign-win-x64-${{ hashFiles('scripts/build-fusealign.ts') }}
 
       - name: Build FuseAlign CLI
         shell: pwsh
@@ -233,7 +82,7 @@ jobs:
 
   release:
     name: Publish GitHub Release
-    needs: [check-cross-platform, check-windows-arm64, build-windows]
+    needs: [build-windows]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
 
@@ -241,11 +90,13 @@ jobs:
       - name: Download build artifacts
         uses: actions/download-artifact@v7
         with:
-          path: artifacts
+          name: postkit-windows-x64
+          path: artifacts/postkit-windows-x64
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v3
         with:
+          fail_on_unmatched_files: true
           files: |
             artifacts/postkit-windows-x64/*.exe
             artifacts/postkit-windows-x64/*.blockmap

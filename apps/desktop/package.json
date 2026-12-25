@@ -1,6 +1,6 @@
 {
   "name": "@postkit/desktop",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Local post-production toolkit for video editors",
   "homepage": "https://github.com/dhrvjgd/postkit",
   "author": "Dhruv Jangid",
@@ -29,7 +29,7 @@
   },
   "devDependencies": {
     "@electron-toolkit/tsconfig": "^2.0.0",
-    "@fontsource-variable/geist": "^5.3.1",
+    "@fontsource-variable/geist": "^6.0.0",
     "@hugeicons/core-free-icons": "catalog:",
     "@hugeicons/svelte": "catalog:",
     "@internationalized/date": "^3.12.4",

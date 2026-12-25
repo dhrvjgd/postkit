@@ -180,7 +180,10 @@ describe("transcribe helpers", () => {
     expect(hinglishModel?.forcedLanguage).toBe("en");
     expect(hinglishModel?.supportsTranslation).toBe(false);
     expect(resolveDtwPreset("hindi2hinglish-apex-q8_0")).toBe("large.v3.turbo");
-    expect(WHISPER_MODELS.some((m) => (m.id as string) === "medium")).toBe(false);
+    expect(WHISPER_MODELS.map((m) => m.id)).toEqual([
+      "large-v3-turbo-q5_0",
+      "hindi2hinglish-apex-q8_0",
+    ]);
   });
 
   test("formats SRT, VTT, TXT and parses whisper JSON output with word tokens", () => {

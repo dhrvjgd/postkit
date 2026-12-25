@@ -21,6 +21,13 @@ type DesktopRpc = {
 };
 
 const REQUEST_NAMES: readonly PostkitRequestName[] = [
+  "getPremiereStatus",
+  "setPremiereEnabled",
+  "checkPremiereRelease",
+  "openPremiereInstaller",
+  "copyPremiereKey",
+  "finishPremiereHandoff",
+  "sendToPremiere",
   "getToolchainStatus",
   "ensureToolchain",
   "pickToolchainInstallDir",

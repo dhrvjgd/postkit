@@ -1,6 +1,6 @@
 {
   "name": "@postkit/desktop",
-  "version": "0.2.2",
+  "version": "0.3.0",
   "description": "Local post-production toolkit for video editors",
   "homepage": "https://github.com/dhrvjgd/postkit",
   "author": "Dhruv Jangid",
@@ -12,7 +12,7 @@
     "svelte-check": "svelte-check --tsconfig ./tsconfig.web.json",
     "typecheck": "bun run typecheck:node && bun run svelte-check",
     "check-types": "bun run typecheck",
-    "test": "bun test src/main/updater.test.ts",
+    "test": "bun test ./src/main/",
     "clean": "rm -rf dist out",
     "start": "electron-vite preview",
     "dev": "electron-vite dev",

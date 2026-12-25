@@ -4,7 +4,8 @@
   "workspaces": {
     "packages": [
       "apps/*",
-      "packages/*"
+      "packages/*",
+      "plugins/*"
     ],
     "catalog": {
       "@hugeicons/core-free-icons": "^4.5.1",
@@ -35,11 +36,12 @@
     "dev": "bun run -F @postkit/desktop dev",
     "ffmpeg:install": "bun run packages/media/src/install-cli.ts",
     "fusealign:build": "bun run scripts/build-fusealign.ts",
-    "lint": "bun lint --no-script apps",
+    "premiere:build": "bun run -F @postkit/premiere build",
+    "lint": "bun lint --no-script apps plugins",
     "format": "bun fmt",
     "check-types": "bun run -F '*' --if-present check-types",
     "test": "bun run -F '*' --if-present test",
-    "clean": "bun run -F '*' --if-present clean && rm -rf bun.lock node_modules apps/*/node_modules packages/*/node_modules"
+    "clean": "bun run -F '*' --if-present clean && rm -rf bun.lock node_modules apps/*/node_modules packages/*/node_modules plugins/*/node_modules"
   },
   "devDependencies": {
     "electron": "^45.8.2",

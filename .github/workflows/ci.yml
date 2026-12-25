@@ -71,7 +71,8 @@ jobs:
       - name: Run tests
         continue-on-error: ${{ matrix.tolerate-media-tests }}
         run: |
-          bun test apps/desktop/src/main/updater.test.ts
+          bun run -F @postkit/desktop test
+          bun run -F @postkit/premiere test
           bun test packages/media/src/media.test.ts
           bun test packages/media/src/tools.test.ts
 
@@ -123,7 +124,8 @@ jobs:
       - name: Run tests
         shell: pwsh
         run: |
-          bun test apps/desktop/src/main/updater.test.ts
+          bun run -F @postkit/desktop test
+          bun run -F @postkit/premiere test
           bun test packages/media/src/media.test.ts
           bun test packages/media/src/tools.test.ts
 
@@ -176,7 +178,8 @@ jobs:
       - name: Run tests
         shell: pwsh
         run: |
-          bun test apps/desktop/src/main/updater.test.ts
+          bun run -F @postkit/desktop test
+          bun run -F @postkit/premiere test
           bun test packages/media/src/media.test.ts
           bun test packages/media/src/tools.test.ts
 

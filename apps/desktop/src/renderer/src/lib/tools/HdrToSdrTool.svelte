@@ -24,6 +24,7 @@
     InstallProgress,
     MediaInfo,
     OutputFormat,
+    PremiereProject,
     ProbeFileResult,
     QualityPreset,
     ToneMapAlgorithm,
@@ -34,6 +35,7 @@
   import { onMount } from "svelte";
   import { toast } from "svelte-sonner";
 
+  import PremiereButton from "#lib/components/PremiereButton.svelte";
   import { Attachment } from "#lib/components/ui/attachment/index.js";
   import { Button } from "#lib/components/ui/button/index.js";
   import { Input } from "#lib/components/ui/input/index.js";
@@ -48,6 +50,7 @@
     normalizePathKey,
     replaceExtension,
   } from "#lib/format.js";
+  import { autoSendToPremiere } from "#lib/premiere.svelte.js";
   import { desktopRpc, isDesktopRuntime, onRpcMessage } from "#lib/rpc.js";
 
   interface ItemConfig {
@@ -61,6 +64,7 @@
   interface QueueItem extends ItemConfig {
     id: string;
     media: MediaInfo;
+    premiereProject?: PremiereProject;
     outputDir: string | null;
     outputPath: string;
     status: "queued" | "running" | "completed" | "failed" | "cancelled";
@@ -77,7 +81,7 @@
     isUpdating: boolean;
     onInstallToolchain: () => Promise<void>;
     onActiveJobChange: (running: boolean) => void;
-    onHandoff: (tool: ToolId, filePaths: string[]) => void;
+    onHandoff: (tool: ToolId, filePaths: string[], project?: PremiereProject) => void;
   }
 
   let {
@@ -139,6 +143,7 @@
   let batchResult = $state<BatchConvertResult | null>(null);
   let errorMessage = $state<string | null>(null);
   let audioHandoffPaths = $state<string[]>([]);
+  let audioHandoffProject = $state<PremiereProject>();
 
   $effect(() => {
     onActiveJobChange(Boolean(activeJobId));
@@ -363,6 +368,7 @@
     }
     if (item.status === "failed") return "Failed";
     if (item.status === "cancelled") return "Cancelled";
+    const source = item.premiereProject ? `Premiere Pro · ${item.premiereProject.name}` : undefined;
     if (isBatch) {
       const enc =
         item.encoderPreference === "auto"
@@ -370,16 +376,14 @@
           : item.encoderPreference === "cpu"
             ? "CPU"
             : item.encoderPreference.toUpperCase();
-      return `${FORMAT_LABELS[item.format]} · ${CODEC_LABELS[item.codec]} · ${QUALITY_LABELS[item.quality]} · ${enc}`;
+      const config = `${FORMAT_LABELS[item.format]} · ${CODEC_LABELS[item.codec]} · ${QUALITY_LABELS[item.quality]} · ${enc}`;
+      return source ? `${config} · ${source}` : config;
     }
-    return undefined;
+    return source;
   }
 
-  function appendProbedMedia(infos: MediaInfo[], replaceAll = false) {
-    if (infos.length === 0) return;
-    batchResult = null;
-    errorMessage = null;
-
+  function appendProbedMedia(infos: MediaInfo[], replaceAll: boolean, project?: PremiereProject) {
+    if (infos.length === 0) return 0;
     const defaults: ItemConfig = selectedItem
       ? {
           format: selectedItem.format,
@@ -396,9 +400,10 @@
           encoderPreference: "auto",
         };
 
-    const existingPaths = replaceAll
-      ? new Set<string>()
-      : new Set(queue.map((q) => normalizePathKey(q.media.filePath)));
+    const existingPaths =
+      replaceAll && !project
+        ? new Set<string>()
+        : new Set(queue.map((q) => normalizePathKey(q.media.filePath)));
     const additions: QueueItem[] = [];
 
     for (const info of infos) {
@@ -408,6 +413,7 @@
       additions.push(
         normalizeItemConfig({
           id: crypto.randomUUID(),
+          premiereProject: project,
           media: info,
           ...defaults,
           outputDir: null,
@@ -420,18 +426,27 @@
       );
     }
 
+    if (!additions.length) return 0;
+    batchResult = null;
+    errorMessage = null;
     if (replaceAll) {
       queue = additions;
       selectedItemId = additions[0]?.id ?? null;
       collapsedInfoIds = {};
       expandedInfoIds = {};
-    } else if (additions.length > 0) {
-      queue = [...queue, ...additions];
-      if (!selectedItemId) selectedItemId = additions[0]?.id ?? null;
+    } else {
+      // A cancelled batch can still contain successful conversions.
+      queue = [...queue.filter((item) => item.status !== "completed"), ...additions];
+      if (!queue.some((item) => item.id === selectedItemId)) selectedItemId = queue[0]!.id;
     }
+    return additions.length;
   }
 
-  function handleProbeResults(results: ProbeFileResult[], replaceAll = false) {
+  function handleProbeResults(
+    results: ProbeFileResult[],
+    replaceAll: boolean,
+    project?: PremiereProject,
+  ) {
     const validVideos: MediaInfo[] = [];
     const audioOnly: string[] = [];
     const rejected: Array<Extract<ProbeFileResult, { ok: false }>> = [];
@@ -448,12 +463,11 @@
       }
     }
 
-    if (validVideos.length > 0) {
-      appendProbedMedia(validVideos, replaceAll);
-    }
+    const count = appendProbedMedia(validVideos, replaceAll, project);
 
     if (audioOnly.length > 0) {
       audioHandoffPaths = audioOnly;
+      audioHandoffProject = project;
     }
 
     if (rejected.length === 1 && rejected[0]) {
@@ -466,20 +480,25 @@
       const suffix = rejected.length > 3 ? ` +${rejected.length - 3} more` : "";
       errorMessage = `${rejected.length} files skipped: ${names}${suffix}`;
     }
+    return count;
   }
 
-  export async function enqueuePaths(filePaths: string[]): Promise<void> {
-    if (!isDesktopRuntime || !toolchainReady || probing || activeJobId || isUpdating) return;
-    if (filePaths.length === 0) return;
+  export async function enqueuePaths(
+    filePaths: string[],
+    project?: PremiereProject,
+  ): Promise<number> {
+    if (!isDesktopRuntime || !toolchainReady || probing || activeJobId || isUpdating) return 0;
+    if (filePaths.length === 0) return 0;
 
     errorMessage = null;
     audioHandoffPaths = [];
     probing = true;
     try {
       const probed = await desktopRpc.probeMediaFiles({ filePaths });
-      handleProbeResults(probed, Boolean(batchResult));
+      return handleProbeResults(probed, Boolean(batchResult), project);
     } catch (err) {
       errorMessage = err instanceof Error ? err.message : String(err);
+      return 0;
     } finally {
       probing = false;
     }
@@ -543,7 +562,7 @@
   }
 
   async function handleConvert() {
-    if (!isDesktopRuntime || queue.length === 0 || activeJobId || isUpdating) return;
+    if (!isDesktopRuntime || queue.length === 0 || probing || activeJobId || isUpdating) return;
     errorMessage = null;
     batchResult = null;
 
@@ -621,7 +640,10 @@
       }),
       onRpcMessage("batchItemComplete", ({ jobId, itemId, ...res }) => {
         if (jobId === activeJobId) {
+          const item = queue.find((q) => q.id === itemId);
+          if (!item || item.status === "completed") return;
           updateItem(itemId, { status: "completed", progress: null, result: res });
+          void autoSendToPremiere(res, item.premiereProject);
         }
       }),
       onRpcMessage("batchItemError", ({ jobId, itemId, message }) => {
@@ -701,7 +723,7 @@
           onclick={() => {
             const paths = [...audioHandoffPaths];
             audioHandoffPaths = [];
-            onHandoff("vocal-separator", paths);
+            onHandoff("vocal-separator", paths, audioHandoffProject);
           }}
         >
           <HugeiconsIcon icon={AudioWave01Icon} size={13} />
@@ -713,7 +735,7 @@
           onclick={() => {
             const paths = [...audioHandoffPaths];
             audioHandoffPaths = [];
-            onHandoff("transcribe", paths);
+            onHandoff("transcribe", paths, audioHandoffProject);
           }}
         >
           <HugeiconsIcon icon={Mic01Icon} size={13} />
@@ -1009,7 +1031,7 @@
                           size="sm"
                           onclick={(e: MouseEvent) => {
                             e.stopPropagation();
-                            onHandoff("vocal-separator", [res.outputPath]);
+                            onHandoff("vocal-separator", [res.outputPath], item.premiereProject);
                           }}
                         >
                           <HugeiconsIcon icon={AudioWave01Icon} size={13} />
@@ -1020,7 +1042,7 @@
                           size="sm"
                           onclick={(e: MouseEvent) => {
                             e.stopPropagation();
-                            onHandoff("transcribe", [res.outputPath]);
+                            onHandoff("transcribe", [res.outputPath], item.premiereProject);
                           }}
                         >
                           <HugeiconsIcon icon={Mic01Icon} size={13} />
@@ -1028,7 +1050,8 @@
                         </Button>
                       {/if}
                     </div>
-                    <div class="flex items-center gap-2">
+                    <div class="flex flex-wrap items-center gap-2">
+                      <PremiereButton result={res} />
                       <Button
                         variant="outline"
                         onclick={(e: MouseEvent) => {
@@ -1107,6 +1130,7 @@
                 </Button>
                 {#if isBatch && item.status === "completed" && item.result}
                   {const res = $derived(item.result)}
+                  <PremiereButton result={res} />
                   {#if item.media.hasAudio}
                     <Button
                       variant="ghost"
@@ -1115,7 +1139,7 @@
                       aria-label="Transcribe output"
                       onclick={(e: MouseEvent) => {
                         e.stopPropagation();
-                        onHandoff("transcribe", [res.outputPath]);
+                        onHandoff("transcribe", [res.outputPath], item.premiereProject);
                       }}
                     >
                       <HugeiconsIcon icon={Mic01Icon} size={14} />
@@ -1411,6 +1435,7 @@
         class="px-3.5"
         disabled={queue.some((item) => !item.outputPath.trim()) ||
           installingToolchain ||
+          probing ||
           isUpdating}
         onclick={handleConvert}
       >

@@ -1,0 +1,294 @@
+import ppro from "premierepro";
+import { entrypoints, storage, versions } from "uxp";
+
+import {
+  activeProject,
+  getSelection,
+  importOutputs,
+  pathsForTool,
+  projectInfo,
+  watchSelection,
+} from "./premiere.ts";
+import type { ImportRequest, Selection, SelectionSource, Tool } from "./premiere.ts";
+
+function byId<T extends HTMLElement = HTMLElement>(id: string): T {
+  return document.getElementById(id) as T;
+}
+
+const show = (id: string, visible: boolean): void => {
+  byId(id).style.display = visible ? "flex" : "none";
+};
+const message = (text: string): void => {
+  byId("message").textContent = text;
+};
+const tools: Tool[] = ["transcribe", "vocal-separator", "hdr-to-sdr"];
+const keyName = "postkit-pairing-key";
+const validKey = /^[0-9a-f]{32}$/;
+
+interface Session {
+  key: string;
+  saveKey: boolean;
+  revision: number;
+  connected?: boolean;
+  sending?: boolean;
+  selection: Selection | null;
+  projectId?: string | null;
+  unwatch: () => void;
+  pollTimer?: ReturnType<typeof setTimeout>;
+  refreshTimer?: ReturnType<typeof setTimeout>;
+}
+
+let session: Session | undefined;
+let visible = false;
+
+const errorMessage = (error: unknown, fallback: string): string =>
+  error instanceof Error && error.message ? error.message : fallback;
+
+// UXP supports XHR timeouts even on hosts without AbortController.
+function post<T>(key: string, route: string, body: unknown): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", "http://127.0.0.1:47831/v1/" + route);
+    xhr.setRequestHeader("Authorization", "Bearer " + key);
+    xhr.setRequestHeader("Content-Type", "application/json");
+    xhr.responseType = "json";
+    xhr.timeout = route === "send" ? 120000 : 5000;
+    xhr.onload = () => {
+      const response = xhr.response as { error?: string } | null;
+      if (xhr.status >= 200 && xhr.status < 300 && response) {
+        resolve(response as T);
+      } else {
+        const error = new Error(response?.error || "Unexpected response from PostKit.") as Error & {
+          status?: number;
+        };
+        error.status = xhr.status;
+        reject(error);
+      }
+    };
+    xhr.ontimeout = () => reject(new Error("PostKit timed out. Check the queue in PostKit."));
+    xhr.onerror = () => reject(new Error("Open PostKit and enable Premiere Pro in Settings."));
+    xhr.send(JSON.stringify(body));
+  });
+}
+
+function renderSelection(selection: Selection | null, error?: string): void {
+  const count = selection?.files.length ?? 0;
+  const skipped = selection?.skipped ?? 0;
+  const name =
+    count === 1 ? (selection?.files[0]?.path.split(/[\\/]/).pop() ?? "") : count + " source files";
+  byId("source").textContent =
+    count && selection?.source ? "Send to PostKit · " + selection.source : "Send to PostKit";
+  byId("selection").textContent =
+    error ||
+    (count
+      ? name + (skipped ? " · " + skipped + " skipped" : "")
+      : skipped
+        ? "Choose online audio or video files."
+        : "Select audio or video in the Project panel or timeline.");
+  show("actions", count > 0);
+  for (const tool of tools) {
+    const paths = count && selection ? pathsForTool(selection, tool) : [];
+    show(tool, paths.length > 0);
+    byId<HTMLButtonElement>(tool).disabled = !session?.connected || Boolean(session.sending);
+  }
+}
+
+function refresh(source?: SelectionSource): void {
+  const current = session;
+  if (!current) return;
+  clearTimeout(current.refreshTimer);
+  current.selection = null;
+  const revision = ++current.revision;
+  current.refreshTimer = setTimeout(async () => {
+    let next: Selection | null = null;
+    let error: string | undefined;
+    try {
+      next = await getSelection(ppro, await activeProject(ppro), source);
+    } catch (err) {
+      error = errorMessage(err, "Could not read the selection. Select the clips again.");
+    }
+    if (current !== session || current.revision !== revision) return;
+    current.selection = next;
+    renderSelection(next, error);
+  }, 70);
+}
+
+async function send(tool: Tool): Promise<void> {
+  const current = session;
+  if (!current?.connected || !current.selection || current.sending) return;
+  const selection = current.selection;
+  const revision = current.revision;
+  current.sending = true;
+  renderSelection(selection);
+  message("Sending to PostKit…");
+  try {
+    const filePaths = pathsForTool(selection, tool);
+    const active = await activeProject(ppro);
+    const project = projectInfo(active);
+    const fresh = active ? await getSelection(ppro, active, selection.source) : null;
+    if (current !== session) return;
+    if (
+      !filePaths.length ||
+      project?.id !== selection.project.id ||
+      revision !== current.revision ||
+      JSON.stringify(pathsForTool(fresh, tool)) !== JSON.stringify(filePaths)
+    ) {
+      if (revision === current.revision) refresh(selection.source);
+      throw new Error("The selection changed. Review the files and send again.");
+    }
+    const reply = await post<{ count: number }>(current.key, "send", { tool, project, filePaths });
+    if (current === session) {
+      message(
+        reply.count + (reply.count === 1 ? " file" : " files") + " queued. Continue in PostKit.",
+      );
+    }
+  } catch (error) {
+    if (current === session) message(errorMessage(error, "Could not send to PostKit."));
+  } finally {
+    current.sending = false;
+    if (current === session) renderSelection(current.selection);
+  }
+}
+
+async function receive(current: Session, request: ImportRequest): Promise<void> {
+  const { id } = request;
+  const result: { id: string; error?: string } = { id };
+  try {
+    await importOutputs(ppro, request, () => current === session);
+    if (current === session) {
+      message(
+        request.destination === "current-bin"
+          ? "Imported into the current bin."
+          : "Imported into the project root.",
+      );
+    }
+  } catch (error) {
+    result.error = errorMessage(error, "Premiere could not import the files.");
+    if (current === session) message(result.error);
+  }
+  // Retry only the acknowledgement if the connection dropped after import.
+  try {
+    await post(current.key, "result", result);
+  } catch (error) {
+    if ((error as { status?: number } | null)?.status || current !== session) throw error;
+    await post(current.key, "result", result);
+  }
+}
+
+async function poll(current: Session): Promise<void> {
+  let delay = 1500;
+  try {
+    const project = projectInfo(await activeProject(ppro));
+    if (current !== session) return;
+    const { request } = await post<{ request: ImportRequest | null }>(current.key, "poll", {
+      project,
+      pluginVersion: versions.plugin,
+    });
+    if (current !== session) return;
+    if (!current.connected || current.projectId !== project?.id) {
+      current.projectId = project?.id;
+      current.connected = true;
+      byId("connection").textContent = "Connected";
+      byId("dot").style.backgroundColor = "#4ecc8d";
+      message("");
+      refresh();
+    }
+    byId("destination").textContent = project
+      ? "Returns go to " + project.name + "."
+      : "Open a project to receive files.";
+    if (current.saveKey) {
+      current.saveKey = false;
+      void storage.secureStorage.setItem(keyName, current.key).catch(() => {
+        if (current === session)
+          message("Connected for this session. Premiere could not save the key.");
+      });
+    }
+    if (request) {
+      await receive(current, request);
+      delay = 100;
+    }
+  } catch (error) {
+    if (current !== session) return;
+    if ((error as { status?: number } | null)?.status === 401) {
+      disconnect();
+      message(errorMessage(error, "Pair again."));
+      return;
+    }
+    current.connected = false;
+    renderSelection(current.selection);
+    byId("connection").textContent = "Reconnecting…";
+    byId("dot").style.backgroundColor = "#efb14b";
+    byId("destination").textContent = "";
+    message(errorMessage(error, "Could not reach PostKit."));
+  }
+  if (current === session) current.pollTimer = setTimeout(() => void poll(current), delay);
+}
+
+function connect(key: string, saveKey: boolean): void {
+  if (!visible || session) return;
+  if (!validKey.test(key)) {
+    message("Paste the 32-character key from PostKit.");
+    return;
+  }
+  show("pair", false);
+  show("session", true);
+  byId<HTMLInputElement>("key").value = "";
+  byId("connection").textContent = "Connecting…";
+  byId("dot").style.backgroundColor = "#bdbdbd";
+  byId("destination").textContent = "";
+  message("");
+  renderSelection(null);
+  session = { key, saveKey, revision: 0, selection: null, unwatch: watchSelection(ppro, refresh) };
+  void poll(session);
+}
+
+function stop(): void {
+  if (!session) return;
+  const previous = session;
+  session = undefined;
+  clearTimeout(previous.pollTimer);
+  clearTimeout(previous.refreshTimer);
+  previous.unwatch();
+}
+
+function disconnect(): void {
+  stop();
+  void storage.secureStorage.removeItem(keyName).catch(() => {});
+  message("");
+  show("session", false);
+  show("pair", true);
+}
+
+async function openPanel(): Promise<void> {
+  if (visible) return;
+  visible = true;
+  show("session", false);
+  show("pair", true);
+  message("");
+  const bytes = await storage.secureStorage.getItem(keyName).catch(() => null);
+  if (bytes?.length === 32) connect(String.fromCharCode(...bytes), false);
+}
+
+function closePanel(): void {
+  visible = false;
+  stop();
+}
+
+byId("connect").addEventListener("click", () =>
+  connect(byId<HTMLInputElement>("key").value.trim(), true),
+);
+byId("disconnect").addEventListener("click", disconnect);
+for (const tool of tools) byId(tool).addEventListener("click", () => void send(tool));
+
+entrypoints.setup({
+  plugin: { destroy: closePanel },
+  panels: {
+    postkit: {
+      show() {
+        void openPanel();
+      },
+      hide: closePanel,
+      destroy: closePanel,
+    },
+  },
+});

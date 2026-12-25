@@ -1,0 +1,21 @@
+{
+  "manifestVersion": 5,
+  "id": "com.postkit.premiere",
+  "name": "PostKit",
+  "version": "1.0.0",
+  "main": "index.html",
+  "host": { "app": "premierepro", "minVersion": "25.6.0" },
+  "entrypoints": [
+    {
+      "type": "panel",
+      "id": "postkit",
+      "label": { "default": "PostKit" },
+      "minimumSize": { "width": 230, "height": 200 },
+      "preferredDockedSize": { "width": 300, "height": 360 },
+      "preferredFloatingSize": { "width": 320, "height": 380 }
+    }
+  ],
+  "requiredPermissions": {
+    "network": { "domains": ["http://127.0.0.1"] }
+  }
+}

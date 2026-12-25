@@ -17,9 +17,9 @@
   import { HugeiconsIcon } from "@hugeicons/svelte";
   import type {
     AudioOutputFormat,
-    BatchSeparateResult,
     InstallProgress,
     MediaInfo,
+    PremiereProject,
     ProbeFileResult,
     SeparateProgress,
     SeparateResult,
@@ -34,6 +34,7 @@
   import { onMount } from "svelte";
   import { toast } from "svelte-sonner";
 
+  import PremiereButton from "#lib/components/PremiereButton.svelte";
   import { Attachment } from "#lib/components/ui/attachment/index.js";
   import { Button } from "#lib/components/ui/button/index.js";
   import * as Dialog from "#lib/components/ui/dialog/index.js";
@@ -42,11 +43,13 @@
   import * as Select from "#lib/components/ui/select/index.js";
   import { dirNameOf, formatBytes, formatDuration, normalizePathKey } from "#lib/format.js";
   import { loadPreferences, savePreferences } from "#lib/preferences.js";
+  import { autoSendToPremiere } from "#lib/premiere.svelte.js";
   import { desktopRpc, isDesktopRuntime, onRpcMessage } from "#lib/rpc.js";
 
   interface QueueItem {
     id: string;
     media: MediaInfo;
+    premiereProject?: PremiereProject;
     status: "queued" | "running" | "completed" | "failed" | "cancelled";
     progress: SeparateProgress | null;
     result: SeparateResult | null;
@@ -59,7 +62,7 @@
     isUpdating: boolean;
     onInstallToolchain: () => Promise<void>;
     onActiveJobChange: (running: boolean) => void;
-    onHandoff: (tool: ToolId, filePaths: string[]) => void;
+    onHandoff: (tool: ToolId, filePaths: string[], project?: PremiereProject) => void;
   }
 
   let {
@@ -156,7 +159,7 @@
   let probing = $state(false);
   let activeJobId = $state<string | null>(null);
   let cancelling = $state(false);
-  let batchResult = $state<BatchSeparateResult | null>(null);
+  const repeatBatch = $derived(!queue.some((item) => item.status === "queued"));
   let errorMessage = $state<string | null>(null);
 
   $effect(() => {
@@ -303,7 +306,7 @@
     }
   }
 
-  function handleProbeResults(results: ProbeFileResult[]) {
+  function handleProbeResults(results: ProbeFileResult[], project?: PremiereProject): number {
     const valid: MediaInfo[] = [];
     const rejected: string[] = [];
 
@@ -319,16 +322,16 @@
       }
     }
 
+    const additions: QueueItem[] = [];
     if (valid.length > 0) {
-      batchResult = null;
       const existing = new Set(queue.map((q) => normalizePathKey(q.media.filePath)));
-      const additions: QueueItem[] = [];
       for (const media of valid) {
         const key = normalizePathKey(media.filePath);
         if (existing.has(key)) continue;
         existing.add(key);
         additions.push({
           id: crypto.randomUUID(),
+          premiereProject: project,
           media,
           status: "queued",
           progress: null,
@@ -345,9 +348,13 @@
     if (rejected.length > 0) {
       errorMessage = `Skipped: ${rejected.slice(0, 3).join(", ")}${rejected.length > 3 ? ` +${rejected.length - 3} more` : ""}`;
     }
+    return additions.length;
   }
 
-  export async function enqueuePaths(filePaths: string[]): Promise<void> {
+  export async function enqueuePaths(
+    filePaths: string[],
+    project?: PremiereProject,
+  ): Promise<number> {
     if (
       !isDesktopRuntime ||
       !toolchainReady ||
@@ -357,16 +364,17 @@
       activeJobId ||
       isUpdating
     ) {
-      return;
+      return 0;
     }
-    if (filePaths.length === 0) return;
+    if (filePaths.length === 0) return 0;
     errorMessage = null;
     probing = true;
     try {
       const probed = await desktopRpc.probeMediaFiles({ filePaths });
-      handleProbeResults(probed);
+      return handleProbeResults(probed, project);
     } catch (err) {
       errorMessage = err instanceof Error ? err.message : String(err);
+      return 0;
     } finally {
       probing = false;
     }
@@ -411,32 +419,41 @@
   function removeItem(id: string) {
     if (activeJobId) return;
     queue = queue.filter((q) => q.id !== id);
-    if (queue.length === 0) batchResult = null;
   }
 
   function handleReset() {
     if (activeJobId) return;
     queue = [];
-    batchResult = null;
     errorMessage = null;
   }
 
   async function handleStart() {
-    if (!isDesktopRuntime || queue.length === 0 || activeJobId || !toolReady || isUpdating) return;
+    if (
+      !isDesktopRuntime ||
+      queue.length === 0 ||
+      probing ||
+      activeJobId ||
+      !toolReady ||
+      isUpdating
+    )
+      return;
     errorMessage = null;
-    batchResult = null;
 
-    queue = queue.map((item) => ({
-      ...item,
-      status: "queued",
-      progress: null,
-      result: null,
-      error: null,
-    }));
+    // Only an explicit repeat should process and send finished items again.
+    if (repeatBatch) {
+      queue = queue.map((item) => ({
+        ...item,
+        status: "queued",
+        progress: null,
+        result: null,
+        error: null,
+      }));
+    }
+    const pending = queue.filter((item) => item.status === "queued");
 
     try {
       const { jobId } = await desktopRpc.startBatchSeparation({
-        items: queue.map((item) => ({
+        items: pending.map((item) => ({
           id: item.id,
           inputPath: item.media.filePath,
           outputDir: outputDir ?? dirNameOf(item.media.filePath),
@@ -498,7 +515,10 @@
       }),
       onRpcMessage("separateItemComplete", ({ jobId, itemId, ...res }) => {
         if (jobId === activeJobId) {
+          const item = queue.find((q) => q.id === itemId);
+          if (!item || item.status === "completed") return;
           updateItem(itemId, { status: "completed", progress: null, result: res });
+          void autoSendToPremiere(res, item.premiereProject);
         }
       }),
       onRpcMessage("separateItemError", ({ jobId, itemId, message }) => {
@@ -510,7 +530,6 @@
         if (jobId === activeJobId) {
           activeJobId = null;
           cancelling = false;
-          batchResult = res;
           if (res.failedCount === 0) {
             toast.success(
               res.completedCount === 1
@@ -827,12 +846,13 @@
                     </Button>
                   {/if}
                 </div>
+                <PremiereButton result={res} />
                 {#if res.vocalsPath}
                   {const vPath = $derived(res.vocalsPath)}
                   <Button
                     variant="secondary"
                     size="sm"
-                    onclick={() => onHandoff("transcribe", [vPath])}
+                    onclick={() => onHandoff("transcribe", [vPath], item.premiereProject)}
                   >
                     <HugeiconsIcon icon={Mic01Icon} size={12} />
                     Transcribe vocals
@@ -850,7 +870,9 @@
           title={item.media.fileName}
           icon={isAudio ? FileAudioIcon : Video01Icon}
           badge={isAudio ? "Audio" : "Video → Stems"}
-          description={desc}
+          description={item.premiereProject
+            ? `${desc} · Premiere Pro · ${item.premiereProject.name}`
+            : desc}
           footer={item.status === "running" || item.error || item.result ? itemFooter : undefined}
         >
           {#snippet actions()}
@@ -991,10 +1013,10 @@
         </Button>
         <Button
           class="px-3.5"
-          disabled={!toolReady || downloading || isUpdating}
+          disabled={!toolReady || probing || downloading || isUpdating}
           onclick={handleStart}
         >
-          {batchResult ? "Separate again" : "Separate"}
+          {repeatBatch ? "Separate again" : "Separate"}
         </Button>
       {/if}
     </div>

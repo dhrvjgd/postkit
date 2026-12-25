@@ -158,7 +158,7 @@ try {
     // Enable runtime backend loading and use the generic backend thread-setter proc so
     // fusealign-cli does not link directly against a single static ggml-cpu variant.
     const modelPath = join(cloneDir, "ggml/src/model.cpp");
-    const modelSrc = await readFile(modelPath, "utf8");
+    const modelSrc = (await readFile(modelPath, "utf8")).replace(/\r\n/g, "\n");
     const initTarget =
       "void Model::Impl::init_backend(const BackendOptions & options) {\n    const std::string & device = options.device;";
     const isCpuTarget = "    if (ggml_backend_is_cpu(backend)) {";
@@ -184,25 +184,50 @@ try {
       );
     await writeFile(modelPath, patchedModel, "utf8");
     console.log("Patched ggml/src/model.cpp for dynamic ggml CPU backend dispatch");
+
+    // Older Linux ARM64 compilers (e.g. GCC 13 on Ubuntu 24.04) reject +sme; guard the
+    // armv9.2 SME variants so GGML_CPU_ALL_VARIANTS builds cleanly across compiler versions.
+    if (process.platform === "linux" && process.arch === "arm64") {
+      const ggmlSrcCmakePath = join(cloneDir, "ggml/ggml/src/CMakeLists.txt");
+      const cmakeSrc = (await readFile(ggmlSrcCmakePath, "utf8")).replace(/\r\n/g, "\n");
+      const smeTarget = [
+        "            ggml_add_cpu_backend_variant(armv9.2_1    DOTPROD FP16_VECTOR_ARITHMETIC SVE MATMUL_INT8 SME)",
+        "            ggml_add_cpu_backend_variant(armv9.2_2    DOTPROD FP16_VECTOR_ARITHMETIC SVE MATMUL_INT8 SVE2 SME)",
+      ].join("\n");
+      if (!cmakeSrc.includes(smeTarget)) {
+        throw new Error("Could not patch ggml/ggml/src/CMakeLists.txt to guard ARM SME variants");
+      }
+      const smeReplacement = [
+        "            include(CheckCXXCompilerFlag)",
+        '            check_cxx_compiler_flag("-march=armv9.2-a+dotprod+fp16+sve+i8mm+sve2+sme" GGML_CXX_SUPPORTS_ARMV9_2_SME)',
+        "            if (GGML_CXX_SUPPORTS_ARMV9_2_SME)",
+        "                ggml_add_cpu_backend_variant(armv9.2_1    DOTPROD FP16_VECTOR_ARITHMETIC SVE MATMUL_INT8 SME)",
+        "                ggml_add_cpu_backend_variant(armv9.2_2    DOTPROD FP16_VECTOR_ARITHMETIC SVE MATMUL_INT8 SVE2 SME)",
+        "            else()",
+        '                message(STATUS "Skipping armv9.2 SME variants: compiler does not support +sme")',
+        "            endif()",
+      ].join("\n");
+      await writeFile(ggmlSrcCmakePath, cmakeSrc.replace(smeTarget, smeReplacement), "utf8");
+      console.log("Patched ggml/ggml/src/CMakeLists.txt to guard ARM SME variants");
+    }
   }
 
-  const cmakeArgs = [
-    "-B",
-    buildDir,
-    "-S",
-    join(cloneDir, "ggml"),
-    "-DCMAKE_BUILD_TYPE=Release",
-    "-DGGML_NATIVE=OFF",
-  ];
+  const cmakeArgs = ["-B", buildDir, "-S", join(cloneDir, "ggml"), "-DCMAKE_BUILD_TYPE=Release"];
   if (useDynamicCpuVariants) {
-    cmakeArgs.push("-DBUILD_SHARED_LIBS=ON", "-DGGML_BACKEND_DL=ON", "-DGGML_CPU_ALL_VARIANTS=ON");
+    cmakeArgs.push(
+      "-DGGML_NATIVE=OFF",
+      "-DBUILD_SHARED_LIBS=ON",
+      "-DGGML_BACKEND_DL=ON",
+      "-DGGML_CPU_ALL_VARIANTS=ON",
+    );
     if (process.platform === "linux") {
       cmakeArgs.push("-DCMAKE_BUILD_RPATH=$ORIGIN", "-DCMAKE_INSTALL_RPATH=$ORIGIN");
     } else if (process.platform === "darwin") {
       cmakeArgs.push("-DCMAKE_BUILD_RPATH=@loader_path", "-DCMAKE_INSTALL_RPATH=@loader_path");
     }
   } else {
-    cmakeArgs.push("-DBUILD_SHARED_LIBS=OFF");
+    // MSVC on ARM requires GGML_NATIVE=ON (ggml/src/ggml-cpu/CMakeLists.txt).
+    cmakeArgs.push("-DGGML_NATIVE=ON", "-DBUILD_SHARED_LIBS=OFF");
   }
 
   code = await run("cmake", cmakeArgs);

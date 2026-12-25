@@ -1,6 +1,6 @@
 {
   "name": "@postkit/desktop",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Local post-production toolkit for video editors",
   "homepage": "https://github.com/dhrvjgd/postkit",
   "author": "Dhruv Jangid",

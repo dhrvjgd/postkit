@@ -32,3 +32,6 @@ yarn-error.log*
 # Misc
 .DS_Store
 *.pem
+
+# Bundled native binaries (built per OS)
+apps/desktop/resources/fusealign/

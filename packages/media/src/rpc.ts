@@ -2,11 +2,24 @@ import type {
   AppUpdateState,
   BatchConvertOptions,
   BatchConvertResult,
+  BatchSeparateOptions,
+  BatchSeparateResult,
+  BatchTranscribeOptions,
+  BatchTranscribeResult,
   ConvertProgress,
   ConvertResult,
   InstallProgress,
+  ParsedTranscriptFile,
   ProbeFileResult,
+  SeparateProgress,
+  SeparateResult,
+  SeparationModelId,
   ToolchainStatus,
+  TranscribeProgress,
+  TranscribeResult,
+  TranscribeStatus,
+  VocalSeparatorStatus,
+  WhisperModelId,
 } from "./types.js";
 
 export type * from "./types.js";
@@ -24,7 +37,23 @@ export interface PostkitRequestMap {
     params: undefined;
     response: ProbeFileResult[];
   };
+  pickMediaFiles: {
+    params: undefined;
+    response: ProbeFileResult[];
+  };
+  pickTranscribeFiles: {
+    params: undefined;
+    response: { mediaResults: ProbeFileResult[]; transcriptPaths: string[] };
+  };
+  readTranscriptFile: {
+    params: { filePath: string };
+    response: ParsedTranscriptFile;
+  };
   probeFiles: {
+    params: { filePaths: string[] };
+    response: ProbeFileResult[];
+  };
+  probeMediaFiles: {
     params: { filePaths: string[] };
     response: ProbeFileResult[];
   };
@@ -37,6 +66,66 @@ export interface PostkitRequestMap {
     response: { jobId: string };
   };
   cancelConversion: {
+    params: { jobId: string };
+    response: { cancelled: boolean };
+  };
+  getTranscribeStatus: {
+    params: undefined;
+    response: TranscribeStatus;
+  };
+  ensureWhisperBinary: {
+    params: undefined;
+    response: TranscribeStatus;
+  };
+  downloadWhisperModel: {
+    params: { modelId: WhisperModelId };
+    response: TranscribeStatus;
+  };
+  deleteWhisperModel: {
+    params: { modelId: WhisperModelId };
+    response: TranscribeStatus;
+  };
+  ensureFuseAlignBinary: {
+    params: undefined;
+    response: TranscribeStatus;
+  };
+  downloadAlignerModel: {
+    params: undefined;
+    response: TranscribeStatus;
+  };
+  deleteAlignerModel: {
+    params: undefined;
+    response: TranscribeStatus;
+  };
+  startBatchTranscribe: {
+    params: BatchTranscribeOptions;
+    response: { jobId: string };
+  };
+  cancelTranscribe: {
+    params: { jobId: string };
+    response: { cancelled: boolean };
+  };
+  getVocalSeparatorStatus: {
+    params: undefined;
+    response: VocalSeparatorStatus;
+  };
+  ensureBsRoformerBinary: {
+    params: undefined;
+    response: VocalSeparatorStatus;
+  };
+  downloadSeparationModel: {
+    params: { modelId: SeparationModelId };
+    response: VocalSeparatorStatus;
+  };
+  deleteSeparationModel: {
+    params: { modelId: SeparationModelId };
+    response: VocalSeparatorStatus;
+  };
+  startBatchSeparation: {
+    params: BatchSeparateOptions;
+    response: { jobId: string };
+  };
+  cancelSeparation: {
     params: { jobId: string };
     response: { cancelled: boolean };
   };
@@ -68,6 +157,8 @@ export type PostkitResponse<K extends PostkitRequestName> = PostkitRequestMap[K]
 
 export interface PostkitEventMap {
   toolchainProgress: InstallProgress;
+  whisperSetupProgress: InstallProgress;
+  separationSetupProgress: InstallProgress;
   appUpdateState: AppUpdateState;
   batchItemStart: { jobId: string; itemId: string };
   batchItemProgress: ConvertProgress & { jobId: string; itemId: string };
@@ -75,6 +166,18 @@ export interface PostkitEventMap {
   batchItemError: { jobId: string; itemId: string; message: string };
   batchComplete: BatchConvertResult & { jobId: string };
   batchCancelled: { jobId: string; message: string };
+  transcribeItemStart: { jobId: string; itemId: string };
+  transcribeItemProgress: TranscribeProgress & { jobId: string; itemId: string };
+  transcribeItemComplete: TranscribeResult & { jobId: string; itemId: string };
+  transcribeItemError: { jobId: string; itemId: string; message: string };
+  transcribeBatchComplete: BatchTranscribeResult & { jobId: string };
+  transcribeBatchCancelled: { jobId: string; message: string };
+  separateItemStart: { jobId: string; itemId: string };
+  separateItemProgress: SeparateProgress & { jobId: string; itemId: string };
+  separateItemComplete: SeparateResult & { jobId: string; itemId: string };
+  separateItemError: { jobId: string; itemId: string; message: string };
+  separateBatchComplete: BatchSeparateResult & { jobId: string };
+  separateBatchCancelled: { jobId: string; message: string };
 }
 
 export type PostkitEventName = keyof PostkitEventMap;

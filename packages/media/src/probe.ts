@@ -285,11 +285,9 @@ function parseDolbyVisionProfile(sideDataList?: FfprobeSideData[]): number | nul
   return null;
 }
 
-/**
- * Inspects a video file via `ffprobe` and classifies its HDR color metadata.
- */
-export const probeVideo = (
+const probeInternal = (
   filePath: string,
+  allowAudioOnly: boolean,
 ): Effect.Effect<MediaInfo, ProbeError | ToolchainError, ToolchainService> =>
   Effect.gen(function* () {
     const fileStats = yield* Effect.tryPromise({
@@ -356,30 +354,72 @@ export const probeVideo = (
     const video = streams.find(
       (s) => s.codec_type === "video" && s.disposition?.attached_pic !== 1,
     );
-    if (!video) {
-      return yield* new ProbeError({
-        filePath,
-        message: "Not a video file",
-      });
-    }
-
     const audio = streams.find((s) => s.codec_type === "audio");
-    const durationSeconds = Number(parsed.format?.duration) || Number(video.duration) || 0;
+    const durationSeconds =
+      Number(parsed.format?.duration) || Number(video?.duration) || Number(audio?.duration) || 0;
 
-    if (isStillImageOrAttachment(filePath, parsed.format?.format_name, video, durationSeconds)) {
+    if (
+      video &&
+      isStillImageOrAttachment(filePath, parsed.format?.format_name, video, durationSeconds)
+    ) {
       return yield* new ProbeError({
         filePath,
-        message: "Not a video file",
+        message: allowAudioOnly ? "Not a video or audio file" : "Not a video file",
       });
     }
 
-    const hdrType = detectHdrType(video);
-    const tags = buildTagMap(parsed.format?.tags, video.tags, audio?.tags);
     const containerExt = extname(filePath).slice(1).trim().toUpperCase();
     const containerFormat =
       containerExt || parsed.format?.format_name?.split(",")[0]?.trim().toUpperCase() || null;
 
+    if (!video) {
+      if (!allowAudioOnly || !audio) {
+        return yield* new ProbeError({
+          filePath,
+          message: allowAudioOnly ? "Not a video or audio file" : "Not a video file",
+        });
+      }
+
+      const tags = buildTagMap(parsed.format?.tags, audio.tags);
+      return {
+        mediaKind: "audio",
+        filePath,
+        fileName: basename(filePath),
+        fileSizeBytes: fileStats.size,
+        durationSeconds: Number.isFinite(durationSeconds) ? durationSeconds : 0,
+        width: 0,
+        height: 0,
+        fps: null,
+        codecName: audio.codec_name ?? "unknown",
+        codecProfile: audio.profile ?? null,
+        pixelFormat: "audio",
+        bitDepth: parsePositiveNumber(audio.bits_per_raw_sample),
+        videoBitrateBps: null,
+        bitrateBps:
+          parsePositiveNumber(audio.bit_rate) ?? parsePositiveNumber(parsed.format?.bit_rate),
+        containerFormat,
+        colorSpace: "unknown",
+        colorTransfer: "unknown",
+        colorPrimaries: "unknown",
+        hdrType: "sdr",
+        isHdr: false,
+        hdrPeakNits: null,
+        dolbyVisionProfile: null,
+        hasAudio: true,
+        audioCodec: audio.codec_name ?? null,
+        audioChannels: parsePositiveNumber(audio.channels),
+        audioSampleRate: parsePositiveNumber(audio.sample_rate),
+        device: parseDeviceMetadata(tags),
+        software: parseSoftwareMetadata(tags),
+        capturedAt: parseCapturedAt(tags),
+      };
+    }
+
+    const hdrType = detectHdrType(video);
+    const tags = buildTagMap(parsed.format?.tags, video.tags, audio?.tags);
+
     return {
+      mediaKind: "video",
       filePath,
       fileName: basename(filePath),
       fileSizeBytes: fileStats.size,
@@ -412,6 +452,22 @@ export const probeVideo = (
   });
 
 /**
+ * Inspects a video file via `ffprobe` and classifies its HDR color metadata.
+ */
+export const probeVideo = (
+  filePath: string,
+): Effect.Effect<MediaInfo, ProbeError | ToolchainError, ToolchainService> =>
+  probeInternal(filePath, false);
+
+/**
+ * Inspects a video or audio file via `ffprobe`.
+ */
+export const probeMedia = (
+  filePath: string,
+): Effect.Effect<MediaInfo, ProbeError | ToolchainError, ToolchainService> =>
+  probeInternal(filePath, true);
+
+/**
  * Probes multiple video files concurrently using bounded Effect fibers.
  */
 export const probeVideos = (
@@ -426,7 +482,7 @@ export const probeVideos = (
   });
 
 /**
- * Probes multiple files concurrently, isolating invalid/non-video file errors per file.
+ * Probes multiple video files concurrently, isolating invalid/non-video file errors per file.
  */
 export const probeVideosSettled = (
   filePaths: readonly string[],
@@ -438,6 +494,36 @@ export const probeVideosSettled = (
       filePaths,
       (filePath) =>
         probeVideo(filePath).pipe(
+          Effect.result,
+          Effect.map((outcome): ProbeFileResult => {
+            if (outcome._tag === "Success") {
+              return { ok: true, media: outcome.success };
+            }
+            return {
+              ok: false,
+              filePath,
+              fileName: basename(filePath),
+              message: outcome.failure.message,
+            };
+          }),
+        ),
+      { concurrency: 4 },
+    );
+  });
+
+/**
+ * Probes multiple video or audio files concurrently, isolating errors per file.
+ */
+export const probeMediaSettled = (
+  filePaths: readonly string[],
+): Effect.Effect<ProbeFileResult[], ToolchainError, ToolchainService> =>
+  Effect.gen(function* () {
+    const toolchain = yield* ToolchainService;
+    yield* toolchain.ensure();
+    return yield* Effect.forEach(
+      filePaths,
+      (filePath) =>
+        probeMedia(filePath).pipe(
           Effect.result,
           Effect.map((outcome): ProbeFileResult => {
             if (outcome._tag === "Success") {

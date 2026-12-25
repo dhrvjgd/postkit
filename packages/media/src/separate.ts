@@ -36,6 +36,7 @@ import type {
   SeparationModelId,
   SeparationModelInfo,
   SeparationStemId,
+  ToolchainSource,
   VocalSeparatorStatus,
 } from "./types.js";
 
@@ -256,10 +257,13 @@ async function ensureLinuxSonameSymlinks(dir: string): Promise<void> {
   }
 }
 
-async function resolveBsRoformerBinary(): Promise<string | null> {
+async function resolveBsRoformerBinaryWithSource(): Promise<{
+  binaryPath: string;
+  source: ToolchainSource;
+} | null> {
   const envPath = process.env["POSTKIT_BSROFORMER_PATH"]?.trim();
   if (envPath && (await isRunnableBsRoformer(envPath))) {
-    return envPath;
+    return { binaryPath: envPath, source: "env" };
   }
 
   const managedCandidate = await findFileRecursive(
@@ -267,15 +271,19 @@ async function resolveBsRoformerBinary(): Promise<string | null> {
     bsRoformerBinaryName(),
   );
   if (managedCandidate && (await isRunnableBsRoformer(managedCandidate))) {
-    return managedCandidate;
+    return { binaryPath: managedCandidate, source: "managed" };
   }
 
   const sysPath = which("bs_roformer-cli");
   if (sysPath && (await isRunnableBsRoformer(sysPath))) {
-    return sysPath;
+    return { binaryPath: sysPath, source: "path" };
   }
 
   return null;
+}
+
+async function resolveBsRoformerBinary(): Promise<string | null> {
+  return (await resolveBsRoformerBinaryWithSource())?.binaryPath ?? null;
 }
 
 async function detectBsRoformerBackends(binaryPath: string | null): Promise<{
@@ -483,10 +491,11 @@ export const getVocalSeparatorStatus = (): Effect.Effect<VocalSeparatorStatus> =
     const bsRoformerAutoInstallSupported = Boolean(
       BSROFORMER_BIN_MANIFEST[bsRoformerPlatformKey()],
     );
-    const [bsRoformerBinaryPath, models] = await Promise.all([
-      resolveBsRoformerBinary(),
+    const [bsRoformerBin, models] = await Promise.all([
+      resolveBsRoformerBinaryWithSource(),
       listSeparationModels(),
     ]);
+    const bsRoformerBinaryPath = bsRoformerBin?.binaryPath ?? null;
     const detected = await detectBsRoformerBackends(bsRoformerBinaryPath);
     const { devices, executionProviders, defaultDevice } = buildDeviceOptions(
       bsRoformerBinaryPath,
@@ -497,6 +506,7 @@ export const getVocalSeparatorStatus = (): Effect.Effect<VocalSeparatorStatus> =
     return {
       ready: Boolean(bsRoformerBinaryPath) && anyModelInstalled,
       bsRoformerBinaryReady: Boolean(bsRoformerBinaryPath),
+      bsRoformerBinarySource: bsRoformerBin?.source,
       bsRoformerBinaryPath: bsRoformerBinaryPath ?? undefined,
       bsRoformerAutoInstallSupported,
       executionProviders,
@@ -738,6 +748,35 @@ export const deleteSeparationModel = (
       catch: (cause) =>
         new ConversionError({
           message: cause instanceof Error ? cause.message : `Failed deleting model ${spec.label}`,
+          cause,
+        }),
+    });
+
+    return yield* getVocalSeparatorStatus();
+  });
+
+/**
+ * Removes the managed `BSRoformer.cpp` runtime once all separation models have been deleted.
+ */
+export const uninstallBsRoformerBinary = (): Effect.Effect<VocalSeparatorStatus, ConversionError> =>
+  Effect.gen(function* () {
+    const models = yield* Effect.promise(() => listSeparationModels());
+    const installedCount = models.filter((m) => m.installed).length;
+    if (installedCount > 0) {
+      return yield* new ConversionError({
+        message:
+          installedCount === 1
+            ? "Delete the downloaded Stem Separator model first before uninstalling BSRoformer.cpp."
+            : `Delete the ${installedCount} downloaded Stem Separator models first before uninstalling BSRoformer.cpp.`,
+      });
+    }
+
+    const runtimeDir = resolveBsRoformerRuntimeDir();
+    yield* Effect.tryPromise({
+      try: () => rm(runtimeDir, { recursive: true, force: true }),
+      catch: (cause) =>
+        new ConversionError({
+          message: cause instanceof Error ? cause.message : "Failed uninstalling BSRoformer.cpp",
           cause,
         }),
     });

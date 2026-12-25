@@ -48,6 +48,7 @@
     "shadcn-svelte": "catalog:",
     "svelte": "catalog:",
     "svelte-check": "catalog:",
+    "svelte-sonner": "^1.2.3",
     "tailwind-variants": "catalog:",
     "tailwindcss": "catalog:",
     "tw-animate-css": "catalog:",

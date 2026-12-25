@@ -1,5 +1,10 @@
 <script lang="ts">
-  import { AudioWave01Icon, Film01Icon, Mic01Icon } from "@hugeicons/core-free-icons";
+  import {
+    AudioWave01Icon,
+    Film01Icon,
+    Mic01Icon,
+    Settings01Icon,
+  } from "@hugeicons/core-free-icons";
   import { HugeiconsIcon, type IconSvgElement } from "@hugeicons/svelte";
   import type { ToolId } from "@postkit/media/rpc";
 
@@ -53,10 +58,12 @@
   interface Props {
     activeTool: ToolId;
     activeJobs: Record<ToolId, boolean>;
+    settingsOpen: boolean;
     onSelect: (tool: ToolId) => void;
+    onOpenSettings: () => void;
   }
 
-  let { activeTool, activeJobs, onSelect }: Props = $props();
+  let { activeTool, activeJobs, settingsOpen, onSelect, onOpenSettings }: Props = $props();
 </script>
 
 <aside
@@ -77,7 +84,7 @@
             {group.label}
           </span>
           {#each group.items as item (item.id)}
-            {const selected = $derived(activeTool === item.id)}
+            {const selected = $derived(!settingsOpen && activeTool === item.id)}
             {const running = $derived(Boolean(activeJobs[item.id]))}
             <button
               type="button"
@@ -104,4 +111,21 @@
       {/each}
     </nav>
   </ScrollArea>
+
+  <div class="border-sidebar-border/60 border-t p-2">
+    <button
+      type="button"
+      class={cn(
+        "flex w-full cursor-pointer items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs transition-colors",
+        settingsOpen
+          ? "bg-sidebar-accent text-foreground font-medium"
+          : "text-muted-foreground hover:bg-sidebar-accent/60 hover:text-foreground",
+      )}
+      aria-current={settingsOpen ? "page" : undefined}
+      onclick={onOpenSettings}
+    >
+      <HugeiconsIcon icon={Settings01Icon} size={16} class="shrink-0" />
+      <span class="min-w-0 flex-1 truncate">Settings</span>
+    </button>
+  </div>
 </aside>

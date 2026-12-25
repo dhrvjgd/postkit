@@ -32,6 +32,7 @@
     VocalSeparatorStatus,
   } from "@postkit/media/rpc";
   import { onMount } from "svelte";
+  import { toast } from "svelte-sonner";
 
   import { Attachment } from "#lib/components/ui/attachment/index.js";
   import { Button } from "#lib/components/ui/button/index.js";
@@ -229,7 +230,7 @@
     return "CPU";
   });
 
-  async function refreshStatus() {
+  export async function refreshStatus() {
     if (!isDesktopRuntime) return;
     try {
       const next = await desktopRpc.getVocalSeparatorStatus();
@@ -255,8 +256,11 @@
     errorMessage = null;
     try {
       status = await desktopRpc.ensureBsRoformerBinary();
+      toast.success("BSRoformer.cpp installed");
     } catch (err) {
-      errorMessage = err instanceof Error ? err.message : String(err);
+      const msg = err instanceof Error ? err.message : String(err);
+      errorMessage = msg;
+      toast.error(msg);
     } finally {
       setupProgress = null;
       settingUpBinary = false;
@@ -269,8 +273,12 @@
     errorMessage = null;
     try {
       status = await desktopRpc.downloadSeparationModel({ modelId });
+      const label = status.models.find((m) => m.id === modelId)?.label ?? "Model";
+      toast.success(`${label} downloaded`);
     } catch (err) {
-      errorMessage = err instanceof Error ? err.message : String(err);
+      const msg = err instanceof Error ? err.message : String(err);
+      errorMessage = msg;
+      toast.error(msg);
     } finally {
       setupProgress = null;
       downloading = false;
@@ -282,10 +290,14 @@
     deleting = true;
     errorMessage = null;
     try {
+      const label = status?.models.find((m) => m.id === modelId)?.label ?? "Model";
       status = await desktopRpc.deleteSeparationModel({ modelId });
       deleteConfirmDialogOpen = false;
+      toast.success(`${label} deleted`);
     } catch (err) {
-      errorMessage = err instanceof Error ? err.message : String(err);
+      const msg = err instanceof Error ? err.message : String(err);
+      errorMessage = msg;
+      toast.error(msg);
     } finally {
       deleting = false;
     }
@@ -499,6 +511,21 @@
           activeJobId = null;
           cancelling = false;
           batchResult = res;
+          if (res.failedCount === 0) {
+            toast.success(
+              res.completedCount === 1
+                ? "Stem separation complete"
+                : `Separated ${res.completedCount} files`,
+            );
+          } else if (res.completedCount === 0) {
+            toast.error(
+              res.failedCount === 1
+                ? "Stem separation failed"
+                : `${res.failedCount} separations failed`,
+            );
+          } else {
+            toast.warning(`Separated ${res.completedCount}, ${res.failedCount} failed`);
+          }
         }
       }),
       onRpcMessage("separateBatchCancelled", ({ jobId, message }) => {
@@ -512,6 +539,9 @@
           );
           if (message && message !== "Separation cancelled") {
             errorMessage = message;
+            toast.error(message);
+          } else {
+            toast.info("Separation cancelled");
           }
         }
       }),
@@ -553,43 +583,52 @@
       </Button>
     </div>
   {:else if isDesktopRuntime && status && !binaryReady}
-    <div class="border-border bg-card flex flex-col gap-3 rounded-lg border p-4">
-      <div class="flex flex-wrap items-start justify-between gap-3">
-        <div class="space-y-1">
-          <p class="text-sm font-medium">Set up BSRoformer.cpp runtime</p>
-          <p class="text-muted-foreground max-w-md text-xs">
-            One-time download to run stem separation on your GPU or CPU.
+    <div class="border-border bg-card flex flex-col gap-3 rounded-xl border p-4">
+      <div class="flex items-center justify-between gap-4">
+        <div class="min-w-0 flex-1 space-y-0.5">
+          <h2 class="text-foreground text-sm font-medium">BSRoformer.cpp</h2>
+          <p class="text-muted-foreground text-xs">
+            One-time download to run stem separation locally.
           </p>
         </div>
         {#if status.bsRoformerAutoInstallSupported}
-          <Button size="sm" disabled={settingUpBinary} onclick={handleSetupBsRoformer}>
+          <Button
+            size="sm"
+            class="shrink-0"
+            disabled={settingUpBinary}
+            onclick={handleSetupBsRoformer}
+          >
             <HugeiconsIcon icon={Download01Icon} size={14} />
-            {settingUpBinary ? "Installing..." : "Install runtime"}
+            {settingUpBinary ? "Installing..." : "Install"}
           </Button>
         {/if}
       </div>
 
       {#if settingUpBinary && setupProgress}
-        <div class="flex flex-col gap-1.5 pt-1">
-          <div class="flex items-center justify-between text-xs">
-            <span class="truncate font-medium">{setupProgress.message}</span>
+        <div class="space-y-1.5">
+          <div class="flex items-center justify-between gap-2 text-xs">
+            <span class="text-muted-foreground truncate">{setupProgress.message}</span>
             {#if setupProgress.percent !== undefined}
-              <span class="text-muted-foreground tabular-nums">{setupProgress.percent}%</span>
+              <span class="text-foreground shrink-0 font-medium tabular-nums">
+                {setupProgress.percent}%
+              </span>
             {/if}
           </div>
-          {#if setupProgress.percent !== undefined}
-            <div class="bg-secondary h-1.5 w-full overflow-hidden rounded-full">
+          <div class="bg-secondary h-1.5 w-full overflow-hidden rounded-full">
+            {#if setupProgress.percent !== undefined}
               <div
                 class="bg-primary h-full transition-all duration-150"
                 style:width={`${setupProgress.percent}%`}
               ></div>
-            </div>
-          {/if}
+            {:else}
+              <div class="bg-primary h-full w-1/3 animate-pulse rounded-full"></div>
+            {/if}
+          </div>
         </div>
       {/if}
 
       {#if status.error}
-        <p class="text-destructive text-xs">{status.error}</p>
+        <p class="text-destructive text-xs break-words">{status.error}</p>
       {/if}
     </div>
   {:else if isDesktopRuntime && status && selectedModel}

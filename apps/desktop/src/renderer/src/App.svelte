@@ -10,11 +10,15 @@
   import { AlertDialog } from "bits-ui";
   import { ModeWatcher } from "mode-watcher";
   import { onMount, tick } from "svelte";
+  import { toast } from "svelte-sonner";
 
   import DropOverlay from "#lib/components/DropOverlay.svelte";
+  import SettingsView from "#lib/components/SettingsView.svelte";
+  import SetupDialog from "#lib/components/SetupDialog.svelte";
   import Sidebar from "#lib/components/Sidebar.svelte";
   import { Button } from "#lib/components/ui/button/index.js";
   import { ScrollArea } from "#lib/components/ui/scroll-area/index.js";
+  import { Toaster } from "#lib/components/ui/sonner/index.js";
   import { formatBytes } from "#lib/format.js";
   import { desktopRpc, extractDroppedFilePaths, isDesktopRuntime, onRpcMessage } from "#lib/rpc.js";
   import HdrToSdrTool from "#lib/tools/HdrToSdrTool.svelte";
@@ -22,10 +26,15 @@
   import VocalSeparatorTool from "#lib/tools/VocalSeparatorTool.svelte";
 
   let activeTool = $state<ToolId>("hdr-to-sdr");
+  let settingsOpen = $state(false);
 
   let toolchain = $state<ToolchainStatus | null>(null);
+  let lastPickedFolder = $state<string | undefined>(undefined);
   let installProgress = $state<InstallProgress | null>(null);
   let installingToolchain = $state(false);
+  let pickingExistingFfmpeg = $state(false);
+  let setupError = $state<string | null>(null);
+  let showSetupDialog = $state(false);
   let globalError = $state<string | null>(null);
 
   let updateState = $state<AppUpdateState | null>(null);
@@ -62,23 +71,84 @@
   async function refreshToolchain() {
     if (!isDesktopRuntime) return;
     try {
-      toolchain = await desktopRpc.getToolchainStatus();
+      const next = await desktopRpc.getToolchainStatus();
+      toolchain = next;
+      if (!next.ready) {
+        showSetupDialog = true;
+      }
     } catch (err) {
       globalError = err instanceof Error ? err.message : String(err);
     }
   }
 
   async function handleInstallToolchain() {
-    if (!isDesktopRuntime || installingToolchain) return;
-    installingToolchain = true;
+    if (!isDesktopRuntime || installingToolchain || pickingExistingFfmpeg) return;
+    setupError = null;
     globalError = null;
+
+    let targetDir: string | null = null;
     try {
-      toolchain = await desktopRpc.ensureToolchain();
+      targetDir = await desktopRpc.pickToolchainInstallDir(
+        lastPickedFolder ? { startingFolder: lastPickedFolder } : undefined,
+      );
     } catch (err) {
-      globalError = err instanceof Error ? err.message : String(err);
+      setupError = err instanceof Error ? err.message : String(err);
+      return;
+    }
+
+    if (!targetDir) return;
+    lastPickedFolder = targetDir;
+
+    installingToolchain = true;
+    const wasReady = Boolean(toolchain?.ready);
+    try {
+      const next = await desktopRpc.ensureToolchain({ targetDir });
+      toolchain = next;
+      if (!next.ready) {
+        const msg = next.error ?? "FFmpeg setup did not produce a working installation.";
+        setupError = msg;
+        toast.error(msg);
+      } else {
+        toast.success(wasReady ? "FFmpeg location updated" : "FFmpeg installed");
+      }
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      setupError = message;
+      if (!showSetupDialog && !settingsOpen) {
+        globalError = message;
+      }
+      toast.error(message);
     } finally {
       installProgress = null;
       installingToolchain = false;
+    }
+  }
+
+  async function handleUseExistingFfmpeg() {
+    if (!isDesktopRuntime || installingToolchain || pickingExistingFfmpeg) return;
+    pickingExistingFfmpeg = true;
+    setupError = null;
+    globalError = null;
+    try {
+      const result = await desktopRpc.pickExistingFfmpeg(
+        lastPickedFolder ? { startingFolder: lastPickedFolder } : undefined,
+      );
+      if (result.cancelled) return;
+      toolchain = result.status;
+      if (result.error) {
+        setupError = result.error;
+        toast.error(result.error);
+      } else {
+        if (result.status.ffmpegPath) {
+          const parent = result.status.ffmpegPath.replace(/[\\/][^\\/]+$/, "");
+          if (parent) lastPickedFolder = parent;
+        }
+        toast.success("FFmpeg location updated");
+      }
+    } catch (err) {
+      setupError = err instanceof Error ? err.message : String(err);
+    } finally {
+      pickingExistingFfmpeg = false;
     }
   }
 
@@ -103,6 +173,7 @@
 
   function handleWindowDragEnter(event: DragEvent) {
     if (!hasDraggedFiles(event)) return;
+    if (settingsOpen) return;
     event.preventDefault();
     if (event.dataTransfer) event.dataTransfer.dropEffect = "copy";
     dragDepth += 1;
@@ -110,6 +181,7 @@
 
   function handleWindowDragOver(event: DragEvent) {
     if (!hasDraggedFiles(event)) return;
+    if (settingsOpen) return;
     event.preventDefault();
     if (event.dataTransfer) event.dataTransfer.dropEffect = "copy";
   }
@@ -141,6 +213,7 @@
       return;
     }
 
+    if (settingsOpen) return;
     globalError = null;
     await dispatchPathsToTool(activeTool, filePaths);
   }
@@ -210,13 +283,20 @@
 </script>
 
 <ModeWatcher defaultMode="dark" />
+<Toaster />
 
 <div class="bg-background text-foreground flex h-screen w-full overflow-hidden">
   <Sidebar
     {activeTool}
     {activeJobs}
+    {settingsOpen}
     onSelect={(tool) => {
       activeTool = tool;
+      settingsOpen = false;
+    }}
+    onOpenSettings={() => {
+      setupError = null;
+      settingsOpen = true;
     }}
   />
 
@@ -254,7 +334,7 @@
           </div>
         {/if}
 
-        {#if installProgress && toolchainReady}
+        {#if installProgress && toolchainReady && !settingsOpen}
           <div class="border-border bg-card rounded-lg border p-3.5">
             <div class="flex items-center justify-between text-xs">
               <span class="font-medium">{installProgress.message}</span>
@@ -291,7 +371,7 @@
         {/if}
 
         <!-- Keep all tools mounted so switching tabs preserves queues and running progress -->
-        <div class={activeTool === "hdr-to-sdr" ? "" : "hidden"}>
+        <div class={!settingsOpen && activeTool === "hdr-to-sdr" ? "" : "hidden"}>
           <HdrToSdrTool
             bind:this={hdrTool}
             {toolchain}
@@ -305,7 +385,7 @@
           />
         </div>
 
-        <div class={activeTool === "vocal-separator" ? "" : "hidden"}>
+        <div class={!settingsOpen && activeTool === "vocal-separator" ? "" : "hidden"}>
           <VocalSeparatorTool
             bind:this={separatorTool}
             {toolchain}
@@ -317,7 +397,7 @@
           />
         </div>
 
-        <div class={activeTool === "transcribe" ? "" : "hidden"}>
+        <div class={!settingsOpen && activeTool === "transcribe" ? "" : "hidden"}>
           <TranscribeTool
             bind:this={transcribeTool}
             {toolchain}
@@ -327,12 +407,52 @@
             onActiveJobChange={(running) => setToolActive("transcribe", running)}
           />
         </div>
+
+        {#if settingsOpen}
+          <SettingsView
+            {toolchain}
+            {installProgress}
+            installing={installingToolchain}
+            pickingExisting={pickingExistingFfmpeg}
+            {anyActiveJob}
+            {isUpdating}
+            error={setupError}
+            onDownload={handleInstallToolchain}
+            onUseExisting={handleUseExistingFfmpeg}
+            onRuntimeChanged={(runtime) => {
+              if (runtime === "bsroformer") {
+                void separatorTool?.refreshStatus();
+              } else {
+                void transcribeTool?.refreshStatus();
+              }
+            }}
+          />
+        {/if}
       </div>
     </ScrollArea>
   </main>
 </div>
 
 <DropOverlay visible={dragging} {activeTool} />
+
+{#if isDesktopRuntime && toolchain !== null && (showSetupDialog || !toolchain.ready)}
+  <SetupDialog
+    {toolchain}
+    {installProgress}
+    installing={installingToolchain}
+    pickingExisting={pickingExistingFfmpeg}
+    error={setupError}
+    onDownload={handleInstallToolchain}
+    onUseExisting={handleUseExistingFfmpeg}
+    onContinue={() => {
+      if (toolchain?.ready) {
+        showSetupDialog = false;
+        setupError = null;
+        globalError = null;
+      }
+    }}
+  />
+{/if}
 
 <AlertDialog.Root
   open={updateDialogOpen}

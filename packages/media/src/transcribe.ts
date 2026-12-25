@@ -63,34 +63,58 @@ import type {
 
 const WHISPER_RELEASE_TAG = "b5907";
 const WHISPER_RELEASE_BASE = `https://github.com/ggml-org/whisper.cpp/releases/download/${WHISPER_RELEASE_TAG}`;
+const WHISPER_VULKAN_RELEASE_BASE = `https://github.com/dhrvjgd/postkit/releases/download/whisper-${WHISPER_RELEASE_TAG}-vulkan`;
 const HF_WHISPER_BASE = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main";
 
 interface WhisperArchiveSpec {
   readonly url: string;
   readonly archiveName: string;
   readonly expectedSize: number;
+  readonly variant: "vulkan" | "cpu";
 }
 
-const WHISPER_BIN_MANIFEST: Record<string, WhisperArchiveSpec> = {
+// CPU-only upstream builds (fallback when no Vulkan GPU/driver is available).
+// Intentionally never downloads CUDA archives.
+const WHISPER_CPU_MANIFEST: Record<string, WhisperArchiveSpec> = {
   "linux-x64": {
     url: `${WHISPER_RELEASE_BASE}/whisper-bin-ubuntu-x64.tar.gz`,
     archiveName: "whisper-bin-ubuntu-x64.tar.gz",
     expectedSize: 10413708,
+    variant: "cpu",
   },
   "linux-arm64": {
     url: `${WHISPER_RELEASE_BASE}/whisper-bin-ubuntu-arm64.tar.gz`,
     archiveName: "whisper-bin-ubuntu-arm64.tar.gz",
     expectedSize: 4623550,
+    variant: "cpu",
   },
   "win32-x64": {
     url: `${WHISPER_RELEASE_BASE}/whisper-bin-x64.zip`,
     archiveName: "whisper-bin-x64.zip",
     expectedSize: 9168428,
+    variant: "cpu",
   },
   "win32-arm64": {
     url: `${WHISPER_RELEASE_BASE}/whisper-bin-win-cpu-arm64.zip`,
     archiveName: "whisper-bin-win-cpu-arm64.zip",
     expectedSize: 4379517,
+    variant: "cpu",
+  },
+};
+
+// PostKit CI-built Vulkan archives (NVIDIA, AMD, Intel + dynamic CPU fallback).
+const WHISPER_VULKAN_MANIFEST: Record<string, WhisperArchiveSpec> = {
+  "linux-x64": {
+    url: `${WHISPER_VULKAN_RELEASE_BASE}/whisper-vulkan-linux-x64.tar.gz`,
+    archiveName: "whisper-vulkan-linux-x64.tar.gz",
+    expectedSize: 0,
+    variant: "vulkan",
+  },
+  "win32-x64": {
+    url: `${WHISPER_VULKAN_RELEASE_BASE}/whisper-vulkan-win-x64.zip`,
+    archiveName: "whisper-vulkan-win-x64.zip",
+    expectedSize: 0,
+    variant: "vulkan",
   },
 };
 
@@ -498,6 +522,65 @@ export function resolveDefaultWhisperThreads(cpuCount = cpus().length): number {
   return Math.max(1, Math.min(8, cpuCount > 1 ? cpuCount - 1 : 1));
 }
 
+let hostVulkanCache: boolean | null = null;
+
+/**
+ * Checks whether the current host appears to have a usable Vulkan GPU/runtime
+ * (never downloads or probes CUDA). Result is cached per process.
+ */
+async function detectHostVulkanGpu(): Promise<boolean> {
+  if (hostVulkanCache !== null) return hostVulkanCache;
+
+  let supported = false;
+  try {
+    if (process.platform === "linux") {
+      const renderNodes = await readdir("/dev/dri").catch(() => [] as string[]);
+      const hasRenderNode = renderNodes.some((name) => name.startsWith("renderD"));
+      if (hasRenderNode) {
+        const hasLibVulkan =
+          (await fileExistsWithSize("/usr/lib/libvulkan.so.1", 1)) ||
+          (await fileExistsWithSize("/usr/lib/x86_64-linux-gnu/libvulkan.so.1", 1)) ||
+          (await fileExistsWithSize("/usr/lib64/libvulkan.so.1", 1)) ||
+          Boolean(which("vulkaninfo"));
+        if (hasLibVulkan) {
+          supported = true;
+        } else {
+          const ldconfig = await runProcess("ldconfig", ["-p"], {
+            captureStdout: true,
+            captureStderr: false,
+          }).catch(() => ({ exitCode: 1, stdout: "", stderr: "" }));
+          supported = ldconfig.exitCode === 0 && ldconfig.stdout.includes("libvulkan.so.1");
+        }
+      }
+    } else if (process.platform === "win32") {
+      const sysRoot = process.env["SystemRoot"] || "C:\\Windows";
+      const hasVulkanDll = await fileExistsWithSize(join(sysRoot, "System32", "vulkan-1.dll"), 1);
+      if (hasVulkanDll) {
+        const ps = await runProcess(
+          "powershell",
+          [
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "(Get-CimInstance Win32_VideoController | Select-Object -ExpandProperty Name)",
+          ],
+          { captureStdout: true, captureStderr: false },
+        ).catch(() => ({ exitCode: 1, stdout: "", stderr: "" }));
+        const gpus = ps.stdout
+          .split(/\r?\n/)
+          .map((line) => line.trim())
+          .filter((line) => line && !/microsoft basic display/i.test(line));
+        supported = ps.exitCode === 0 ? gpus.length > 0 : true;
+      }
+    }
+  } catch {
+    supported = false;
+  }
+
+  hostVulkanCache = supported;
+  return supported;
+}
+
 async function detectWhisperBackends(binaryPath: string | null): Promise<{
   hasCuda: boolean;
   hasVulkan: boolean;
@@ -523,9 +606,10 @@ async function detectWhisperBackends(binaryPath: string | null): Promise<{
         f.startsWith("libggml-cuda.") ||
         f.startsWith("cublas64_"),
     );
-  const hasVulkan =
+  const hasVulkanLib =
     lower.has("ggml-vulkan.dll") ||
     [...lower].some((f) => f.startsWith("libggml-vulkan.so") || f.startsWith("libggml-vulkan."));
+  const hasVulkan = hasVulkanLib && (await detectHostVulkanGpu());
   const hasMetal =
     (process.platform === "darwin" && process.arch === "arm64") ||
     [...lower].some((f) => f.startsWith("libggml-metal."));
@@ -540,21 +624,20 @@ function buildTranscribeDeviceOptions(
   devices: TranscribeDeviceOption[];
   defaultDevice: TranscribeDeviceId;
 } {
-  const bestGpu = detected.hasCuda
-    ? "cuda"
+  const bestGpu = detected.hasVulkan
+    ? "vulkan"
     : detected.hasMetal
       ? "metal"
-      : detected.hasVulkan
-        ? "vulkan"
+      : detected.hasCuda
+        ? "cuda"
         : null;
   const bestLabel = bestGpu ? "GPU" : "CPU";
   const missingReason = !binaryPath ? "Set up first" : "Not available (CPU only)";
 
-  const threads = resolveDefaultWhisperThreads();
   const devices: TranscribeDeviceOption[] = [
     {
       id: "auto",
-      label: bestGpu ? "Auto (GPU)" : `Auto (CPU · ${threads} threads)`,
+      label: `Auto (${bestLabel})`,
       shortLabel: `Auto · ${bestLabel}`,
       kind: "auto",
       available: true,
@@ -569,7 +652,7 @@ function buildTranscribeDeviceOptions(
     },
     {
       id: "cpu",
-      label: `CPU (${threads} threads)`,
+      label: "CPU",
       shortLabel: "CPU",
       kind: "cpu",
       available: true,
@@ -655,7 +738,9 @@ export const getTranscribeStatus = (): Effect.Effect<TranscribeStatus> =>
   Effect.promise(async () => {
     const managedDir = resolveWhisperDir();
     const modelsDir = resolveWhisperModelsDir();
-    const autoInstallSupported = Boolean(WHISPER_BIN_MANIFEST[platformKey()]);
+    const autoInstallSupported = Boolean(
+      WHISPER_VULKAN_MANIFEST[platformKey()] ?? WHISPER_CPU_MANIFEST[platformKey()],
+    );
     const [bin, models, aligner] = await Promise.all([
       resolveWhisperBinary(),
       listWhisperModels(),
@@ -794,6 +879,8 @@ async function extractWhisperArchive(archivePath: string, destDir: string): Prom
 
 /**
  * Downloads and extracts the prebuilt `whisper.cpp` runtime (preserving shared libraries).
+ * Detects Vulkan GPU support and downloads the CI-built Vulkan archive when available,
+ * falling back to the upstream CPU archive. Never downloads CUDA.
  */
 export const ensureWhisperBinary = (
   onProgress?: (progress: InstallProgress) => void,
@@ -804,57 +891,85 @@ export const ensureWhisperBinary = (
       return yield* getTranscribeStatus();
     }
 
-    const spec = WHISPER_BIN_MANIFEST[platformKey()];
-    if (!spec) {
+    const key = platformKey();
+    const cpuSpec = WHISPER_CPU_MANIFEST[key];
+    const vulkanSpec = WHISPER_VULKAN_MANIFEST[key];
+    if (!cpuSpec && !vulkanSpec) {
       return yield* new ConversionError({
         message:
           "Automatic whisper.cpp setup is not available on this platform. Install via `brew install whisper-cpp` or set POSTKIT_WHISPER_PATH.",
       });
     }
 
+    const installSpec = async (spec: WhisperArchiveSpec) => {
+      const tempDir = await mkdtemp(join(tmpdir(), "postkit-whisper-"));
+      const archivePath = join(tempDir, spec.archiveName);
+      const extractDir = join(tempDir, "extracted");
+      const runtimeDir = resolveWhisperRuntimeDir();
+      try {
+        await mkdir(extractDir, { recursive: true });
+        await downloadToFile(
+          spec.url,
+          archivePath,
+          spec.archiveName,
+          spec.expectedSize,
+          onProgress,
+        );
+        onProgress?.({ stage: "extracting", message: "Extracting whisper.cpp runtime..." });
+        await extractWhisperArchive(archivePath, extractDir);
+
+        const found = await findFileRecursive(extractDir, whisperBinaryName());
+        if (!found) {
+          throw new Error(`Archive did not contain ${whisperBinaryName()}`);
+        }
+        const sourceDir = dirname(found);
+        const runtimeParent = dirname(runtimeDir);
+        await mkdir(runtimeParent, { recursive: true });
+        const stagingDir = join(runtimeParent, `.runtime.staging-${Date.now()}`);
+        try {
+          await cp(sourceDir, stagingDir, { recursive: true, verbatimSymlinks: true });
+          const stagedBin = join(stagingDir, whisperBinaryName());
+          if (process.platform !== "win32") {
+            await chmod(stagedBin, 0o755).catch(() => {});
+          }
+          if (!(await isRunnableWhisper(stagedBin))) {
+            throw new Error(
+              `Downloaded ${whisperBinaryName()} failed to run (--help check failed)`,
+            );
+          }
+          await rm(runtimeDir, { recursive: true, force: true });
+          await rename(stagingDir, runtimeDir);
+        } catch (err) {
+          await rm(stagingDir, { recursive: true, force: true }).catch(() => {});
+          throw err;
+        }
+
+        onProgress?.({ stage: "ready", message: "whisper.cpp is ready", percent: 100 });
+      } finally {
+        await rm(tempDir, { recursive: true, force: true }).catch(() => {});
+      }
+    };
+
     yield* Effect.tryPromise({
       try: async () => {
-        const tempDir = await mkdtemp(join(tmpdir(), "postkit-whisper-"));
-        const archivePath = join(tempDir, spec.archiveName);
-        const extractDir = join(tempDir, "extracted");
-        const runtimeDir = resolveWhisperRuntimeDir();
-        try {
-          await mkdir(extractDir, { recursive: true });
-          await downloadToFile(
-            spec.url,
-            archivePath,
-            spec.archiveName,
-            spec.expectedSize,
-            onProgress,
-          );
-          onProgress?.({ stage: "extracting", message: "Extracting whisper.cpp runtime..." });
-          await extractWhisperArchive(archivePath, extractDir);
-
-          const found = await findFileRecursive(extractDir, whisperBinaryName());
-          if (!found) {
-            throw new Error(`Archive did not contain ${whisperBinaryName()}`);
-          }
-          const sourceDir = dirname(found);
-          const runtimeParent = dirname(runtimeDir);
-          await mkdir(runtimeParent, { recursive: true });
-          const stagingDir = join(runtimeParent, `.runtime.staging-${Date.now()}`);
+        const useVulkan = Boolean(vulkanSpec) && (await detectHostVulkanGpu());
+        if (useVulkan && vulkanSpec) {
           try {
-            await cp(sourceDir, stagingDir, { recursive: true, verbatimSymlinks: true });
-            if (process.platform !== "win32") {
-              const stagedBin = join(stagingDir, whisperBinaryName());
-              await chmod(stagedBin, 0o755).catch(() => {});
-            }
-            await rm(runtimeDir, { recursive: true, force: true });
-            await rename(stagingDir, runtimeDir);
+            await installSpec(vulkanSpec);
+            return;
           } catch (err) {
-            await rm(stagingDir, { recursive: true, force: true }).catch(() => {});
-            throw err;
+            if (!cpuSpec) throw err;
+            onProgress?.({
+              stage: "downloading",
+              message: "Vulkan runtime unavailable, downloading CPU runtime...",
+              percent: 0,
+            });
           }
-
-          onProgress?.({ stage: "ready", message: "whisper.cpp is ready", percent: 100 });
-        } finally {
-          await rm(tempDir, { recursive: true, force: true }).catch(() => {});
         }
+        if (!cpuSpec) {
+          throw new Error("No compatible whisper.cpp runtime archive available.");
+        }
+        await installSpec(cpuSpec);
       },
       catch: (cause) =>
         new ConversionError({
@@ -921,6 +1036,35 @@ export const deleteWhisperModel = (
       catch: (cause) =>
         new ConversionError({
           message: cause instanceof Error ? cause.message : `Failed deleting model ${spec.label}`,
+          cause,
+        }),
+    });
+
+    return yield* getTranscribeStatus();
+  });
+
+/**
+ * Removes the managed `whisper.cpp` runtime once all Whisper models have been deleted.
+ */
+export const uninstallWhisperBinary = (): Effect.Effect<TranscribeStatus, ConversionError> =>
+  Effect.gen(function* () {
+    const models = yield* Effect.promise(() => listWhisperModels());
+    const installedCount = models.filter((m) => m.installed).length;
+    if (installedCount > 0) {
+      return yield* new ConversionError({
+        message:
+          installedCount === 1
+            ? "Delete the downloaded Whisper model first before uninstalling whisper.cpp."
+            : `Delete the ${installedCount} downloaded Whisper models first before uninstalling whisper.cpp.`,
+      });
+    }
+
+    const runtimeDir = resolveWhisperRuntimeDir();
+    yield* Effect.tryPromise({
+      try: () => rm(runtimeDir, { recursive: true, force: true }),
+      catch: (cause) =>
+        new ConversionError({
+          message: cause instanceof Error ? cause.message : "Failed uninstalling whisper.cpp",
           cause,
         }),
     });
@@ -1061,7 +1205,7 @@ export const ensureFuseAlignBinary = (
   });
 
 /**
- * Downloads the FuseAlign v2 quantized GGUF forced aligner model used by Tight word sync.
+ * Downloads the FuseAlign v2 quantized GGUF forced aligner model used by Precise sync.
  */
 export const downloadAlignerModel = (
   onProgress?: (progress: InstallProgress) => void,
@@ -1588,16 +1732,17 @@ export const transcribeMedia = (
       // Stage 2: Resolve requested compute device and run whisper-cli on the 16 kHz mono WAV.
       const detected = yield* Effect.promise(() => detectWhisperBackends(bin.binaryPath));
       const requestedDevice: TranscribeDeviceId = options.device ?? "auto";
-      const bestGpu = detected.hasCuda
-        ? "cuda"
+      const bestGpu = detected.hasVulkan
+        ? "vulkan"
         : detected.hasMetal
           ? "metal"
-          : detected.hasVulkan
-            ? "vulkan"
+          : detected.hasCuda
+            ? "cuda"
             : null;
 
       let executionProvider = "cpu";
       let useGpu = false;
+      let deviceWarning: string | undefined;
       if (requestedDevice === "cpu") {
         executionProvider = "cpu";
         useGpu = false;
@@ -1616,98 +1761,122 @@ export const transcribeMedia = (
         useGpu = true;
       }
 
-      onProgress?.({
-        stage: "transcribing",
-        percent: 12,
-        message: `Running ${modelSpec.label} (${formatWhisperProviderShortLabel(executionProvider)})...`,
-      });
-
-      // Tight word sync uses FuseAlign v2 forced alignment in Stage 2.5 so whisper-cli keeps flash attention.
+      // Precise sync uses FuseAlign v2 forced alignment in Stage 2.5 so whisper-cli keeps flash attention.
       const captionMode: CaptionMode = options.captionMode ?? "standard";
-      const whisperArgs = buildWhisperCliArgs({
-        modelPath,
-        wavPath: tempWavPath,
-        outputPrefix: tempPrefix,
-        language: modelSpec.forcedLanguage ?? (options.language || "auto"),
-        translateToEnglish: modelSpec.supportsTranslation ? options.translateToEnglish : false,
-        useGpu,
-        captionMode,
-      });
 
-      const whisperProc = yield* Effect.acquireRelease(
-        Effect.try({
-          try: () =>
-            spawnProcess(bin.binaryPath, whisperArgs, {
-              stdout: "pipe",
-              stderr: "pipe",
-            }),
-          catch: (cause) => new ConversionError({ message: "Failed starting whisper-cli", cause }),
-        }),
-        (child) =>
-          Effect.promise(async () => {
-            if (child.exitCode() === null) {
-              killChild(child);
-              await child.exited.catch(() => {});
-            }
+      const runWhisperAttempt = (attemptUseGpu: boolean, providerLabel: string) =>
+        Effect.scoped(
+          Effect.gen(function* () {
+            onProgress?.({
+              stage: "transcribing",
+              percent: 12,
+              message: `Running ${modelSpec.label} (${formatWhisperProviderShortLabel(providerLabel)})...`,
+            });
+
+            const whisperArgs = buildWhisperCliArgs({
+              modelPath,
+              wavPath: tempWavPath,
+              outputPrefix: tempPrefix,
+              language: modelSpec.forcedLanguage ?? (options.language || "auto"),
+              translateToEnglish: modelSpec.supportsTranslation
+                ? options.translateToEnglish
+                : false,
+              useGpu: attemptUseGpu,
+              captionMode,
+            });
+
+            const whisperProc = yield* Effect.acquireRelease(
+              Effect.try({
+                try: () =>
+                  spawnProcess(bin.binaryPath, whisperArgs, {
+                    stdout: "pipe",
+                    stderr: "pipe",
+                  }),
+                catch: (cause) =>
+                  new ConversionError({ message: "Failed starting whisper-cli", cause }),
+              }),
+              (child) =>
+                Effect.promise(async () => {
+                  if (child.exitCode() === null) {
+                    killChild(child);
+                    await child.exited.catch(() => {});
+                  }
+                }),
+            );
+
+            let wasInterrupted = false;
+            const stderrLines: string[] = [];
+
+            const watchProgress = async (stream: NodeJS.ReadableStream | null) => {
+              if (!stream) return;
+              const decoder = new TextDecoder();
+              let buffer = "";
+              for await (const chunk of stream as AsyncIterable<Buffer>) {
+                buffer += decoder.decode(chunk, { stream: true });
+                const lines = buffer.split(/[\r\n]+/);
+                buffer = lines.pop() ?? "";
+                for (const line of lines) {
+                  if (line.trim()) stderrLines.push(line.trim());
+                  const match = /progress\s*=\s*(\d{1,3})%/i.exec(line);
+                  if (match?.[1]) {
+                    const rawPct = Math.min(100, Math.max(0, Number(match[1])));
+                    const span = options.tightWordSync ? 75 : 83;
+                    const mapped = Math.round((12 + rawPct * (span / 100)) * 10) / 10;
+                    onProgress?.({
+                      stage: "transcribing",
+                      percent: mapped,
+                      message: `Transcribing (${rawPct}%)...`,
+                    });
+                  }
+                }
+              }
+            };
+
+            const [, , exitCode] = yield* Effect.tryPromise({
+              try: (signal) => {
+                const onAbort = () => {
+                  wasInterrupted = true;
+                  killChild(whisperProc);
+                };
+                if (signal.aborted) onAbort();
+                else signal.addEventListener("abort", onAbort, { once: true });
+
+                return Promise.all([
+                  watchProgress(whisperProc.stderr),
+                  readStreamToString(whisperProc.stdout),
+                  whisperProc.exited,
+                ]).finally(() => {
+                  signal.removeEventListener("abort", onAbort);
+                });
+              },
+              catch: (cause) =>
+                new ConversionError({ message: "Error running whisper-cli", cause }),
+            });
+
+            return { wasInterrupted, exitCode: exitCode ?? 1, stderrLines };
           }),
-      );
+        );
 
-      let wasInterrupted = false;
-      const stderrLines: string[] = [];
-
-      const watchProgress = async (stream: NodeJS.ReadableStream | null) => {
-        if (!stream) return;
-        const decoder = new TextDecoder();
-        let buffer = "";
-        for await (const chunk of stream as AsyncIterable<Buffer>) {
-          buffer += decoder.decode(chunk, { stream: true });
-          const lines = buffer.split(/[\r\n]+/);
-          buffer = lines.pop() ?? "";
-          for (const line of lines) {
-            if (line.trim()) stderrLines.push(line.trim());
-            const match = /progress\s*=\s*(\d{1,3})%/i.exec(line);
-            if (match?.[1]) {
-              const rawPct = Math.min(100, Math.max(0, Number(match[1])));
-              const span = options.tightWordSync ? 75 : 83;
-              const mapped = Math.round((12 + rawPct * (span / 100)) * 10) / 10;
-              onProgress?.({
-                stage: "transcribing",
-                percent: mapped,
-                message: `Transcribing (${rawPct}%)...`,
-              });
-            }
-          }
-        }
-      };
-
-      const [, , exitCode] = yield* Effect.tryPromise({
-        try: (signal) => {
-          const onAbort = () => {
-            wasInterrupted = true;
-            killChild(whisperProc);
-          };
-          if (signal.aborted) onAbort();
-          else signal.addEventListener("abort", onAbort, { once: true });
-
-          return Promise.all([
-            watchProgress(whisperProc.stderr),
-            readStreamToString(whisperProc.stdout),
-            whisperProc.exited,
-          ]).finally(() => {
-            signal.removeEventListener("abort", onAbort);
-          });
-        },
-        catch: (cause) => new ConversionError({ message: "Error running whisper-cli", cause }),
-      });
-
-      if (wasInterrupted) {
+      let attempt = yield* runWhisperAttempt(useGpu, executionProvider);
+      if (attempt.wasInterrupted) {
         return yield* Effect.interrupt;
       }
 
-      if ((exitCode ?? 1) !== 0) {
+      if (attempt.exitCode !== 0 && requestedDevice === "auto" && useGpu) {
+        executionProvider = "cpu";
+        useGpu = false;
+        deviceWarning = "GPU acceleration failed; fell back to CPU.";
+        attempt = yield* runWhisperAttempt(false, executionProvider);
+        if (attempt.wasInterrupted) {
+          return yield* Effect.interrupt;
+        }
+      }
+
+      if (attempt.exitCode !== 0) {
         return yield* new ConversionError({
           message:
-            stderrLines.slice(-5).join("\n") || `whisper-cli exited with code ${exitCode ?? 1}`,
+            attempt.stderrLines.slice(-5).join("\n") ||
+            `whisper-cli exited with code ${attempt.exitCode}`,
         });
       }
 
@@ -1734,12 +1903,12 @@ export const transcribeMedia = (
         const aligner = yield* Effect.promise(() => getAlignerInfo());
         if (!aligner.binaryReady || !aligner.binaryPath) {
           return yield* new ConversionError({
-            message: `${FUSEALIGN_LABEL} CLI is not installed yet. Install it to use Tight word sync.`,
+            message: `${FUSEALIGN_LABEL} CLI is not installed yet. Install it to use Precise sync.`,
           });
         }
         if (!aligner.installed) {
           return yield* new ConversionError({
-            message: `${FUSEALIGN_LABEL} model is not downloaded yet. Download it to use Tight word sync.`,
+            message: `${FUSEALIGN_LABEL} model is not downloaded yet. Download it to use Precise sync.`,
           });
         }
         const binaryPath = aligner.binaryPath;
@@ -1850,6 +2019,7 @@ export const transcribeMedia = (
         durationMs: Date.now() - startedAt,
         modelId: options.modelId,
         executionProvider,
+        ...(deviceWarning ? { deviceWarning } : {}),
       };
     }),
   );

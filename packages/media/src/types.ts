@@ -159,8 +159,7 @@ export interface BatchConvertResult {
 
 // --- Transcription (whisper.cpp, audio-only extraction) ---
 
-export type WhisperModelId =
-  "large-v3-turbo-q5_0" | "large-v3-q5_0" | "hindi2hinglish-apex-q8_0" | "small" | "base";
+export type WhisperModelId = "large-v3-turbo-q5_0" | "hindi2hinglish-apex-q8_0";
 
 export interface WhisperLanguageInfo {
   readonly code: string;

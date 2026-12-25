@@ -123,10 +123,7 @@
 
   const VALID_MODEL_IDS = new Set<WhisperModelId>([
     "large-v3-turbo-q5_0",
-    "large-v3-q5_0",
     "hindi2hinglish-apex-q8_0",
-    "small",
-    "base",
   ]);
 
   const initialFormats = Array.isArray(savedPrefs.outputFormats)

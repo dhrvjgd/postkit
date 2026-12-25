@@ -249,20 +249,6 @@ export interface WhisperModelSpec {
 
 export const WHISPER_MODELS: readonly WhisperModelSpec[] = [
   {
-    id: "large-v3-q5_0",
-    label: "Whisper Large v3 q5_0",
-    description: "Highest accuracy across 100 languages, with English translation.",
-    languages: "multilingual",
-    languagesLabel: "100 languages",
-    supportedLanguages: WHISPER_LANGUAGES_V3,
-    supportsTranslation: true,
-    accuracy: "Highest",
-    speed: "Slow",
-    fileName: "ggml-large-v3-q5_0.bin",
-    sizeBytes: 1081140203,
-    url: `${HF_WHISPER_BASE}/ggml-large-v3-q5_0.bin`,
-  },
-  {
     id: "large-v3-turbo-q5_0",
     label: "Whisper Large v3 Turbo q5_0 (Recommended)",
     description:
@@ -292,34 +278,6 @@ export const WHISPER_MODELS: readonly WhisperModelSpec[] = [
     fileName: "ggml-apex-hinglish-q8_0.bin",
     sizeBytes: 874188075,
     url: "https://huggingface.co/Marquestra/Whisper-Hindi2Hinglish-Apex-GGML/resolve/main/ggml-apex-hinglish-q8_0.bin",
-  },
-  {
-    id: "small",
-    label: "Whisper Small",
-    description: "Balanced speed and accuracy across 99 languages, with English translation.",
-    languages: "multilingual",
-    languagesLabel: "99 languages",
-    supportedLanguages: WHISPER_LANGUAGES_99,
-    supportsTranslation: true,
-    accuracy: "Good",
-    speed: "Fast",
-    fileName: "ggml-small.bin",
-    sizeBytes: 487601967,
-    url: `${HF_WHISPER_BASE}/ggml-small.bin`,
-  },
-  {
-    id: "base",
-    label: "Whisper Base",
-    description: "Fastest option for quick drafts and previews, with English translation.",
-    languages: "multilingual",
-    languagesLabel: "99 languages",
-    supportedLanguages: WHISPER_LANGUAGES_99,
-    supportsTranslation: true,
-    accuracy: "Basic",
-    speed: "Fastest",
-    fileName: "ggml-base.bin",
-    sizeBytes: 147951465,
-    url: `${HF_WHISPER_BASE}/ggml-base.bin`,
   },
 ];
 
@@ -667,15 +625,9 @@ function buildTranscribeDeviceOptions(
 
 export function resolveDtwPreset(modelId: WhisperModelId): string {
   switch (modelId) {
-    case "large-v3-q5_0":
-      return "large.v3";
     case "large-v3-turbo-q5_0":
     case "hindi2hinglish-apex-q8_0":
       return "large.v3.turbo";
-    case "small":
-      return "small";
-    case "base":
-      return "base";
   }
 }
 

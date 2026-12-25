@@ -1,0 +1,187 @@
+name: Build whisper.cpp (Vulkan)
+
+on:
+  workflow_dispatch:
+    inputs:
+      whisper_tag:
+        description: "ggml-org/whisper.cpp tag to build"
+        required: false
+        default: "b5907"
+  push:
+    tags:
+      - "whisper-*-vulkan"
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux-vulkan:
+    name: Linux x64 (Vulkan)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Resolve whisper.cpp tag
+        id: meta
+        run: |
+          if [ -n "${{ inputs.whisper_tag }}" ]; then
+            TAG="${{ inputs.whisper_tag }}"
+          elif [[ "${GITHUB_REF_NAME}" =~ ^whisper-(.+)-vulkan$ ]]; then
+            TAG="${BASH_REMATCH[1]}"
+          else
+            TAG="b5907"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "release_tag=whisper-${TAG}-vulkan" >> "$GITHUB_OUTPUT"
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build build-essential git ca-certificates \
+            libvulkan-dev glslc spirv-tools
+
+      - name: Checkout whisper.cpp
+        run: |
+          git clone --depth 1 --branch "${{ steps.meta.outputs.tag }}" \
+            https://github.com/ggml-org/whisper.cpp.git whisper-src
+
+      - name: Configure and build (Vulkan + dynamic backends)
+        run: |
+          cmake -S whisper-src -B whisper-build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_BUILD_RPATH='$ORIGIN' \
+            -DCMAKE_INSTALL_RPATH='$ORIGIN' \
+            -DBUILD_SHARED_LIBS=ON \
+            -DGGML_NATIVE=OFF \
+            -DGGML_VULKAN=ON \
+            -DGGML_BACKEND_DL=ON \
+            -DGGML_CPU_ALL_VARIANTS=OFF \
+            -DWHISPER_BUILD_TESTS=OFF \
+            -DWHISPER_BUILD_EXAMPLES=ON
+          cmake --build whisper-build --target whisper-cli -j"$(nproc)"
+
+      - name: Package Linux Vulkan runtime
+        run: |
+          mkdir -p out/whisper-vulkan-linux-x64
+          cp -a whisper-build/bin/whisper-cli out/whisper-vulkan-linux-x64/
+          find whisper-build -name 'libggml*.so*' -o -name 'libwhisper*.so*' | while read -r f; do
+            cp -a "$f" out/whisper-vulkan-linux-x64/
+          done
+          ls -lh out/whisper-vulkan-linux-x64/
+          tar -C out -czf whisper-vulkan-linux-x64.tar.gz whisper-vulkan-linux-x64
+
+      - name: Upload Linux artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: whisper-vulkan-linux-x64
+          path: whisper-vulkan-linux-x64.tar.gz
+          if-no-files-found: error
+
+  build-windows-vulkan:
+    name: Windows x64 (Vulkan)
+    runs-on: windows-latest
+
+    steps:
+      - name: Resolve whisper.cpp tag
+        id: meta
+        shell: pwsh
+        run: |
+          $tag = "${{ inputs.whisper_tag }}"
+          if (-not $tag -and $env:GITHUB_REF_NAME -match '^whisper-(.+)-vulkan$') {
+            $tag = $Matches[1]
+          }
+          if (-not $tag) { $tag = "b5907" }
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "tag=$tag"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "release_tag=whisper-$tag-vulkan"
+
+      - name: Install Vulkan SDK
+        shell: pwsh
+        run: |
+          choco install vulkan-sdk -y --no-progress
+          $sdkDir = Get-ChildItem "C:\VulkanSDK" -Directory | Sort-Object Name -Descending | Select-Object -First 1
+          if (-not $sdkDir) { throw "Vulkan SDK directory not found under C:\VulkanSDK" }
+          Add-Content -Path $env:GITHUB_ENV -Value "VULKAN_SDK=$($sdkDir.FullName)"
+          Add-Content -Path $env:GITHUB_PATH -Value "$($sdkDir.FullName)\Bin"
+
+      - name: Checkout whisper.cpp
+        shell: pwsh
+        run: |
+          git clone --depth 1 --branch "${{ steps.meta.outputs.tag }}" `
+            https://github.com/ggml-org/whisper.cpp.git whisper-src
+
+      - name: Configure and build (Vulkan + dynamic backends)
+        shell: pwsh
+        run: |
+          cmake -S whisper-src -B whisper-build `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DBUILD_SHARED_LIBS=ON `
+            -DGGML_NATIVE=OFF `
+            -DGGML_VULKAN=ON `
+            -DGGML_BACKEND_DL=ON `
+            -DGGML_CPU_ALL_VARIANTS=OFF `
+            -DWHISPER_BUILD_TESTS=OFF `
+            -DWHISPER_BUILD_EXAMPLES=ON
+          cmake --build whisper-build --config Release --target whisper-cli --parallel
+
+      - name: Package Windows Vulkan runtime
+        shell: pwsh
+        run: |
+          $pkg = "out\whisper-vulkan-win-x64"
+          New-Item -ItemType Directory -Force -Path $pkg | Out-Null
+          $bin = Get-ChildItem -Path whisper-build -Recurse -Filter "whisper-cli.exe" | Select-Object -First 1
+          if (-not $bin) { throw "whisper-cli.exe not found in build output" }
+          Copy-Item $bin.FullName $pkg
+          Get-ChildItem -Path $bin.DirectoryName -Filter "*.dll" | Copy-Item -Destination $pkg
+          Get-ChildItem -Path whisper-build -Recurse -Filter "ggml*.dll" | ForEach-Object {
+            if (-not (Test-Path (Join-Path $pkg $_.Name))) { Copy-Item $_.FullName $pkg }
+          }
+          Get-ChildItem $pkg | Format-Table Name, Length
+          Compress-Archive -Path $pkg -DestinationPath "whisper-vulkan-win-x64.zip" -Force
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: whisper-vulkan-win-x64
+          path: whisper-vulkan-win-x64.zip
+          if-no-files-found: error
+
+  release:
+    name: Publish whisper.cpp Vulkan release
+    needs: [build-linux-vulkan, build-windows-vulkan]
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Resolve release tag
+        id: meta
+        run: |
+          if [ -n "${{ inputs.whisper_tag }}" ]; then
+            TAG="${{ inputs.whisper_tag }}"
+          elif [[ "${GITHUB_REF_NAME}" =~ ^whisper-(.+)-vulkan$ ]]; then
+            TAG="${BASH_REMATCH[1]}"
+          else
+            TAG="b5907"
+          fi
+          echo "release_tag=whisper-${TAG}-vulkan" >> "$GITHUB_OUTPUT"
+
+      - name: Download artifacts
+        uses: actions/download-artifact@v7
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Generate checksums
+        run: |
+          cd artifacts
+          sha256sum whisper-vulkan-*.tar.gz whisper-vulkan-*.zip > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ steps.meta.outputs.release_tag }}
+          name: "whisper.cpp ${{ steps.meta.outputs.release_tag }}"
+          body: "Prebuilt ggml-org/whisper.cpp binaries compiled with `-DGGML_VULKAN=ON -DGGML_BACKEND_DL=ON -DGGML_NATIVE=OFF` for Windows x64 and Linux x64."
+          files: |
+            artifacts/whisper-vulkan-linux-x64.tar.gz
+            artifacts/whisper-vulkan-win-x64.zip
+            artifacts/SHA256SUMS.txt

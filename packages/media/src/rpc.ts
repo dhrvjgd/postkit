@@ -30,8 +30,18 @@ export interface PostkitRequestMap {
     response: ToolchainStatus;
   };
   ensureToolchain: {
-    params: undefined;
+    params: { targetDir?: string } | undefined;
     response: ToolchainStatus;
+  };
+  pickToolchainInstallDir: {
+    params: { startingFolder?: string } | undefined;
+    response: string | null;
+  };
+  pickExistingFfmpeg: {
+    params: { startingFolder?: string } | undefined;
+    response:
+      | { readonly cancelled: true }
+      | { readonly cancelled: false; readonly status: ToolchainStatus; readonly error?: string };
   };
   pickInputFiles: {
     params: undefined;
@@ -77,6 +87,10 @@ export interface PostkitRequestMap {
     params: undefined;
     response: TranscribeStatus;
   };
+  uninstallWhisperBinary: {
+    params: undefined;
+    response: TranscribeStatus;
+  };
   downloadWhisperModel: {
     params: { modelId: WhisperModelId };
     response: TranscribeStatus;
@@ -110,6 +124,10 @@ export interface PostkitRequestMap {
     response: VocalSeparatorStatus;
   };
   ensureBsRoformerBinary: {
+    params: undefined;
+    response: VocalSeparatorStatus;
+  };
+  uninstallBsRoformerBinary: {
     params: undefined;
     response: VocalSeparatorStatus;
   };

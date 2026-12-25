@@ -9,11 +9,12 @@ import {
   readFile,
   rename,
   rm,
+  rmdir,
   stat,
   writeFile,
 } from "node:fs/promises";
 import { cpus, homedir, tmpdir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 
 import { Context, Effect, Layer, Schedule } from "effect";
 
@@ -105,7 +106,10 @@ function binaryName(base: "ffmpeg" | "ffprobe"): string {
 }
 
 /**
- * Returns the managed binary directory, honoring `POSTKIT_BIN_DIR` for CI/CD caching.
+ * Returns the default app-agnostic FFmpeg binary directory, honoring `POSTKIT_BIN_DIR`
+ * for CI/CD caching and tests.
+ * - Linux / macOS: `~/.local/bin`
+ * - Windows: `%LOCALAPPDATA%\\ffmpeg\\bin`
  */
 export function resolveManagedBinDir(): string {
   const override = process.env["POSTKIT_BIN_DIR"]?.trim();
@@ -113,16 +117,13 @@ export function resolveManagedBinDir(): string {
 
   if (process.platform === "win32") {
     const localAppData = process.env["LOCALAPPDATA"] || join(homedir(), "AppData", "Local");
-    return join(localAppData, "postkit", "bin");
+    return join(localAppData, "ffmpeg", "bin");
   }
-  if (process.platform === "darwin") {
-    return join(homedir(), "Library", "Application Support", "postkit", "bin");
-  }
-  const xdgData = process.env["XDG_DATA_HOME"] || join(homedir(), ".local", "share");
-  return join(xdgData, "postkit", "bin");
+  return join(homedir(), ".local", "bin");
 }
 
 async function isRunnableBinary(filePath: string): Promise<boolean> {
+  if (!filePath) return false;
   try {
     const info = await stat(filePath);
     if (!info.isFile()) return false;
@@ -131,6 +132,118 @@ async function isRunnableBinary(filePath: string): Promise<boolean> {
     return false;
   }
 }
+
+async function ensureDirectoryWritable(dirPath: string): Promise<void> {
+  await mkdir(dirPath, { recursive: true });
+  const probeFile = join(dirPath, `.postkit-write-test-${process.pid}-${Date.now()}`);
+  await writeFile(probeFile, "", "utf8");
+  await rm(probeFile, { force: true }).catch(() => {});
+}
+
+/**
+ * Validates that an explicit `ffmpeg` and `ffprobe` pair exists and passes `-version`.
+ */
+export const validateToolchainPaths = (
+  ffmpegPath: string,
+  ffprobePath: string,
+): Effect.Effect<ToolchainPaths | null> =>
+  Effect.promise(async () => {
+    const [okFfmpeg, okFfprobe] = await Promise.all([
+      isRunnableBinary(ffmpegPath),
+      isRunnableBinary(ffprobePath),
+    ]);
+    if (!okFfmpeg || !okFfprobe) return null;
+    return { ffmpegPath, ffprobePath, source: "env" as const };
+  });
+
+/**
+ * Validates a user-selected `ffmpeg` executable or directory containing `ffmpeg` and `ffprobe`.
+ */
+export const validateToolchainSelection = (
+  selectedPath: string,
+): Effect.Effect<ToolchainPaths, ToolchainError> =>
+  Effect.tryPromise({
+    try: async () => {
+      const trimmed = selectedPath.trim();
+      if (!trimmed) {
+        throw new ToolchainError({
+          reason: "not-found",
+          message: "No FFmpeg path was selected.",
+        });
+      }
+
+      const ffmpegBin = binaryName("ffmpeg");
+      const ffprobeBin = binaryName("ffprobe");
+
+      const info = await stat(trimmed).catch(() => null);
+      if (!info) {
+        throw new ToolchainError({
+          reason: "not-found",
+          message: `Path does not exist: ${trimmed}`,
+        });
+      }
+
+      let ffmpegPath: string;
+      let ffprobePath: string;
+
+      if (info.isDirectory()) {
+        ffmpegPath = join(trimmed, ffmpegBin);
+        ffprobePath = join(trimmed, ffprobeBin);
+      } else if (info.isFile()) {
+        ffmpegPath = trimmed;
+        ffprobePath = join(dirname(trimmed), ffprobeBin);
+      } else {
+        throw new ToolchainError({
+          reason: "verify-failed",
+          message: "Selected path must be the ffmpeg executable or a folder containing it.",
+        });
+      }
+
+      const ffmpegStat = await stat(ffmpegPath).catch(() => null);
+      if (!ffmpegStat?.isFile()) {
+        throw new ToolchainError({
+          reason: "not-found",
+          message: `Could not find ${ffmpegBin} in ${dirname(ffmpegPath)}.`,
+        });
+      }
+
+      const ffprobeStat = await stat(ffprobePath).catch(() => null);
+      if (!ffprobeStat?.isFile()) {
+        throw new ToolchainError({
+          reason: "not-found",
+          message: `Found ${ffmpegBin}, but ${ffprobeBin} is missing in ${dirname(ffmpegPath)}.`,
+        });
+      }
+
+      const [okFfmpeg, okFfprobe] = await Promise.all([
+        isRunnableBinary(ffmpegPath),
+        isRunnableBinary(ffprobePath),
+      ]);
+
+      if (!okFfmpeg) {
+        throw new ToolchainError({
+          reason: "verify-failed",
+          message: `Selected ${ffmpegBin} failed to run (-version check failed).`,
+        });
+      }
+      if (!okFfprobe) {
+        throw new ToolchainError({
+          reason: "verify-failed",
+          message: `Found ${ffprobeBin} beside ${ffmpegBin}, but it failed to run (-version check failed).`,
+        });
+      }
+
+      return { ffmpegPath, ffprobePath, source: "env" as const };
+    },
+    catch: (err) =>
+      err instanceof ToolchainError
+        ? err
+        : new ToolchainError({
+            reason: "verify-failed",
+            message: err instanceof Error ? err.message : String(err),
+            cause: err,
+          }),
+  });
 
 async function findBinaryRecursive(dir: string, targetName: string): Promise<string | null> {
   const entries = await readdir(dir, { withFileTypes: true });
@@ -321,7 +434,7 @@ async function fetchExpectedSha256(
 const libplaceboCache = new Map<string, boolean>();
 const hwEncodersCache = new Map<string, HardwareEncoderInfo[]>();
 const gpuNameByVendorCache = new Map<string, string | null>();
-let inFlightStatus: Promise<ToolchainStatus> | null = null;
+let inFlightStatus: { key: string; promise: Promise<ToolchainStatus> } | null = null;
 
 interface DiskProbeCache {
   readonly ffmpegPath: string;
@@ -745,7 +858,57 @@ export const checkLibplaceboSupport = (ffmpegPath: string): Effect.Effect<boolea
   });
 
 /**
+ * Returns the legacy per-app PostKit binary directory used before switching to
+ * the app-agnostic default location.
+ */
+export function resolveLegacyManagedBinDir(): string {
+  if (process.platform === "win32") {
+    const localAppData = process.env["LOCALAPPDATA"] || join(homedir(), "AppData", "Local");
+    return join(localAppData, "postkit", "bin");
+  }
+  if (process.platform === "darwin") {
+    return join(homedir(), "Library", "Application Support", "postkit", "bin");
+  }
+  const xdgData = process.env["XDG_DATA_HOME"] || join(homedir(), ".local", "share");
+  return join(xdgData, "postkit", "bin");
+}
+
+/**
+ * Deletes legacy per-app `ffmpeg` and `ffprobe` binaries from `resolveLegacyManagedBinDir()`
+ * (and removes the `bin` folder if empty). Skips deleting any file that matches the active paths.
+ */
+export const cleanupLegacyManagedBinDir = (activePaths?: {
+  readonly ffmpegPath?: string;
+  readonly ffprobePath?: string;
+}): Effect.Effect<void> =>
+  Effect.promise(async () => {
+    const legacyDir = resolveLegacyManagedBinDir();
+    const resolvedActiveFfmpeg = activePaths?.ffmpegPath
+      ? resolve(activePaths.ffmpegPath)
+      : undefined;
+    const resolvedActiveFfprobe = activePaths?.ffprobePath
+      ? resolve(activePaths.ffprobePath)
+      : undefined;
+
+    for (const file of [
+      join(legacyDir, binaryName("ffmpeg")),
+      join(legacyDir, binaryName("ffprobe")),
+      join(legacyDir, `.${binaryName("ffmpeg")}.staging`),
+      join(legacyDir, `.${binaryName("ffprobe")}.staging`),
+    ]) {
+      const resolvedFile = resolve(file);
+      if (resolvedFile === resolvedActiveFfmpeg || resolvedFile === resolvedActiveFfprobe) {
+        continue;
+      }
+      await rm(file, { force: true }).catch(() => {});
+    }
+
+    await rmdir(legacyDir).catch(() => {});
+  });
+
+/**
  * Resolves existing `ffmpeg` and `ffprobe` binaries without downloading.
+ * Order: explicit env paths -> `POSTKIT_BIN_DIR` (if set) -> `PATH` -> default user bin dir.
  */
 export const resolveExistingToolchain = (): Effect.Effect<ToolchainPaths | null, ToolchainError> =>
   Effect.gen(function* () {
@@ -767,21 +930,25 @@ export const resolveExistingToolchain = (): Effect.Effect<ToolchainPaths | null,
       return { ffmpegPath, ffprobePath, source: "env" as const };
     }
 
-    const managedDir = resolveManagedBinDir();
-    const managedFfmpeg = join(managedDir, binaryName("ffmpeg"));
-    const managedFfprobe = join(managedDir, binaryName("ffprobe"));
-    const [okManagedFfmpeg, okManagedFfprobe] = yield* Effect.promise(() =>
-      Promise.all([isRunnableBinary(managedFfmpeg), isRunnableBinary(managedFfprobe)]),
-    );
-    if (okManagedFfmpeg && okManagedFfprobe) {
-      return {
-        ffmpegPath: managedFfmpeg,
-        ffprobePath: managedFfprobe,
-        source: "managed" as const,
-      };
-    }
+    const checkDir = (dir: string) =>
+      Effect.gen(function* () {
+        const candidateFfmpeg = join(dir, binaryName("ffmpeg"));
+        const candidateFfprobe = join(dir, binaryName("ffprobe"));
+        const [okFfmpeg, okFfprobe] = yield* Effect.promise(() =>
+          Promise.all([isRunnableBinary(candidateFfmpeg), isRunnableBinary(candidateFfprobe)]),
+        );
+        if (okFfmpeg && okFfprobe) {
+          return {
+            ffmpegPath: candidateFfmpeg,
+            ffprobePath: candidateFfprobe,
+            source: "managed" as const,
+          };
+        }
+        return null;
+      });
 
-    if (process.env["POSTKIT_FORCE_MANAGED_FFMPEG"] !== "1") {
+    const checkPath = Effect.gen(function* () {
+      if (process.env["POSTKIT_FORCE_MANAGED_FFMPEG"] === "1") return null;
       const sysFfmpeg = which("ffmpeg");
       const sysFfprobe = which("ffprobe");
       if (sysFfmpeg && sysFfprobe) {
@@ -796,16 +963,23 @@ export const resolveExistingToolchain = (): Effect.Effect<ToolchainPaths | null,
           };
         }
       }
+      return null;
+    });
+
+    if (process.env["POSTKIT_BIN_DIR"]?.trim()) {
+      return (yield* checkDir(resolveManagedBinDir())) ?? (yield* checkPath);
     }
 
-    return null;
+    return (yield* checkPath) ?? (yield* checkDir(resolveManagedBinDir()));
   });
 
 /**
- * Downloads, verifies, and atomically installs `ffmpeg` and `ffprobe` into `resolveManagedBinDir()`.
+ * Downloads, verifies, and atomically installs `ffmpeg` and `ffprobe` into `targetDir`
+ * (or `resolveManagedBinDir()` when omitted).
  */
 export const installToolchain = (
   onProgress?: (progress: InstallProgress) => void,
+  targetDirOverride?: string,
 ): Effect.Effect<ToolchainPaths, ToolchainError> =>
   Effect.scoped(
     Effect.gen(function* () {
@@ -817,6 +991,17 @@ export const installToolchain = (
           message: `No prebuilt FFmpeg manifest for platform ${platformKey}. Set POSTKIT_FFMPEG_PATH and POSTKIT_FFPROBE_PATH instead.`,
         });
       }
+
+      const targetDir = targetDirOverride?.trim() || resolveManagedBinDir();
+      yield* Effect.tryPromise({
+        try: () => ensureDirectoryWritable(targetDir),
+        catch: (cause) =>
+          new ToolchainError({
+            reason: "extract-failed",
+            message: `Cannot write to folder ${targetDir}. Choose a writable folder and try again.`,
+            cause,
+          }),
+      });
 
       const workDir = yield* Effect.acquireRelease(
         Effect.tryPromise({
@@ -943,17 +1128,6 @@ export const installToolchain = (
         });
       }
 
-      const targetDir = resolveManagedBinDir();
-      yield* Effect.tryPromise({
-        try: () => mkdir(targetDir, { recursive: true }),
-        catch: (cause) =>
-          new ToolchainError({
-            reason: "extract-failed",
-            message: `Failed creating target directory ${targetDir}`,
-            cause,
-          }),
-      });
-
       const destFfmpeg = join(targetDir, ffmpegBin);
       const destFfprobe = join(targetDir, ffprobeBin);
       const stageFfmpeg = join(targetDir, `.${ffmpegBin}.staging`);
@@ -961,14 +1135,22 @@ export const installToolchain = (
 
       yield* Effect.tryPromise({
         try: async () => {
-          await copyFile(foundFfmpeg, stageFfmpeg);
-          await copyFile(foundFfprobe, stageFfprobe);
-          if (process.platform !== "win32") {
-            await chmod(stageFfmpeg, 0o755);
-            await chmod(stageFfprobe, 0o755);
+          try {
+            await copyFile(foundFfmpeg, stageFfmpeg);
+            await copyFile(foundFfprobe, stageFfprobe);
+            if (process.platform !== "win32") {
+              await chmod(stageFfmpeg, 0o755);
+              await chmod(stageFfprobe, 0o755);
+            }
+            await rename(stageFfmpeg, destFfmpeg);
+            await rename(stageFfprobe, destFfprobe);
+          } catch (err) {
+            await Promise.all([
+              rm(stageFfmpeg, { force: true }).catch(() => {}),
+              rm(stageFfprobe, { force: true }).catch(() => {}),
+            ]);
+            throw err;
           }
-          await rename(stageFfmpeg, destFfmpeg);
-          await rename(stageFfprobe, destFfprobe);
         },
         catch: (cause) =>
           new ToolchainError({
@@ -994,12 +1176,27 @@ export const installToolchain = (
 
 let inFlightInstall: Promise<ToolchainPaths> | null = null;
 
+export interface EnsureToolchainOptions {
+  readonly targetDir?: string;
+}
+
+function resolveInstallTargetDir(selectedDir: string): string {
+  const normalized = selectedDir.trim();
+  if (basename(normalized).toLowerCase() === "ffmpeg") {
+    return normalized;
+  }
+  return join(normalized, "ffmpeg");
+}
+
 /**
  * Ensures `ffmpeg` and `ffprobe` are available, downloading if missing.
+ * When `options.targetDir` is provided, creates an `ffmpeg` subdirectory inside it
+ * (unless the selected folder is already named `ffmpeg`), checks it first, and installs there.
  * Deduplicates concurrent calls within the same process.
  */
 export const ensureToolchain = (
   onProgress?: (progress: InstallProgress) => void,
+  options?: EnsureToolchainOptions,
 ): Effect.Effect<ToolchainPaths, ToolchainError> =>
   Effect.gen(function* () {
     onProgress?.({
@@ -1007,18 +1204,35 @@ export const ensureToolchain = (
       message: "Checking FFmpeg availability...",
     });
 
-    const existing = yield* resolveExistingToolchain();
-    if (existing) {
-      onProgress?.({
-        stage: "ready",
-        message: `FFmpeg ready (${existing.source})`,
-        percent: 100,
-      });
-      return existing;
+    const targetDir = options?.targetDir?.trim()
+      ? resolveInstallTargetDir(options.targetDir)
+      : undefined;
+    if (targetDir) {
+      const targetFfmpeg = join(targetDir, binaryName("ffmpeg"));
+      const targetFfprobe = join(targetDir, binaryName("ffprobe"));
+      const existingInTarget = yield* validateToolchainPaths(targetFfmpeg, targetFfprobe);
+      if (existingInTarget) {
+        onProgress?.({
+          stage: "ready",
+          message: "FFmpeg ready",
+          percent: 100,
+        });
+        return { ...existingInTarget, source: "managed" as const };
+      }
+    } else {
+      const existing = yield* resolveExistingToolchain();
+      if (existing) {
+        onProgress?.({
+          stage: "ready",
+          message: `FFmpeg ready (${existing.source})`,
+          percent: 100,
+        });
+        return existing;
+      }
     }
 
     if (!inFlightInstall) {
-      inFlightInstall = Effect.runPromise(installToolchain(onProgress)).finally(() => {
+      inFlightInstall = Effect.runPromise(installToolchain(onProgress, targetDir)).finally(() => {
         inFlightInstall = null;
       });
     }
@@ -1042,8 +1256,16 @@ export const ensureToolchain = (
  */
 export const getToolchainStatus = (): Effect.Effect<ToolchainStatus> =>
   Effect.promise(() => {
-    if (!inFlightStatus) {
-      inFlightStatus = Effect.runPromise(
+    const envKey = [
+      process.env["POSTKIT_FFMPEG_PATH"] ?? "",
+      process.env["POSTKIT_FFPROBE_PATH"] ?? "",
+      process.env["POSTKIT_BIN_DIR"] ?? "",
+      process.env["POSTKIT_FORCE_MANAGED_FFMPEG"] ?? "",
+    ].join("|");
+
+    if (!inFlightStatus || inFlightStatus.key !== envKey) {
+      const currentKey = envKey;
+      const promise = Effect.runPromise(
         Effect.gen(function* () {
           const managedBinDir = resolveManagedBinDir();
           const existing = yield* resolveExistingToolchain();
@@ -1116,10 +1338,13 @@ export const getToolchainStatus = (): Effect.Effect<ToolchainStatus> =>
           ),
         ),
       ).finally(() => {
-        inFlightStatus = null;
+        if (inFlightStatus?.promise === promise) {
+          inFlightStatus = null;
+        }
       });
+      inFlightStatus = { key: currentKey, promise };
     }
-    return inFlightStatus;
+    return inFlightStatus.promise;
   });
 
 export interface ToolchainServiceShape {

@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
+import { readFile, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 
 import { electronApp, is, optimizer } from "@electron-toolkit/utils";
 import {
@@ -10,6 +11,7 @@ import {
   type BatchSeparateOptions,
   type BatchTranscribeOptions,
   type BatchTranscribeResult,
+  cleanupLegacyManagedBinDir,
   convertBatchHdrToSdr,
   deleteAlignerModel,
   deleteSeparationModel,
@@ -29,9 +31,14 @@ import {
   probeMediaSettled,
   probeVideosSettled,
   readTranscriptFile,
+  resolveManagedBinDir,
   type SeparationModelId,
   ToolchainLive,
   transcribeBatchMedia,
+  uninstallBsRoformerBinary,
+  uninstallWhisperBinary,
+  validateToolchainPaths,
+  validateToolchainSelection,
   type WhisperModelId,
 } from "@postkit/media";
 import {
@@ -82,6 +89,71 @@ const activeSeparationWorkers = new Map<
 let mainWindow: BrowserWindow | null = null;
 let updaterController: AppUpdaterController | null = null;
 let updateCheckTimer: ReturnType<typeof setInterval> | null = null;
+const hasExternalFfmpegEnv = Boolean(
+  process.env["POSTKIT_FFMPEG_PATH"]?.trim() || process.env["POSTKIT_FFPROBE_PATH"]?.trim(),
+);
+
+interface SavedToolchainConfig {
+  readonly ffmpegPath: string;
+  readonly ffprobePath: string;
+}
+
+function getSavedToolchainConfigPath(): string {
+  return join(app.getPath("userData"), "toolchain.json");
+}
+
+function findExistingStartFolder(preferred?: string): string {
+  let current = preferred?.trim() ? normalizeNativePath(preferred) : homedir();
+  while (current && !existsSync(current)) {
+    const parent = dirname(current);
+    if (parent === current) return homedir();
+    current = parent;
+  }
+  return current || homedir();
+}
+
+async function applySavedToolchainConfig(): Promise<void> {
+  if (hasExternalFfmpegEnv) return;
+  const configPath = getSavedToolchainConfigPath();
+  let parsed: Partial<SavedToolchainConfig>;
+  try {
+    parsed = JSON.parse(await readFile(configPath, "utf8")) as Partial<SavedToolchainConfig>;
+  } catch {
+    return;
+  }
+
+  const ffmpegPath = typeof parsed.ffmpegPath === "string" ? parsed.ffmpegPath.trim() : "";
+  const ffprobePath = typeof parsed.ffprobePath === "string" ? parsed.ffprobePath.trim() : "";
+  if (!ffmpegPath || !ffprobePath) {
+    await rm(configPath, { force: true }).catch(() => {});
+    return;
+  }
+
+  const valid = await Effect.runPromise(validateToolchainPaths(ffmpegPath, ffprobePath));
+  if (valid) {
+    process.env["POSTKIT_FFMPEG_PATH"] = valid.ffmpegPath;
+    process.env["POSTKIT_FFPROBE_PATH"] = valid.ffprobePath;
+  } else {
+    await rm(configPath, { force: true }).catch(() => {});
+  }
+}
+
+async function saveToolchainConfig(ffmpegPath: string, ffprobePath: string): Promise<void> {
+  const payload: SavedToolchainConfig = { ffmpegPath, ffprobePath };
+  await writeFile(getSavedToolchainConfigPath(), JSON.stringify(payload, null, 2), "utf8");
+  if (!hasExternalFfmpegEnv) {
+    process.env["POSTKIT_FFMPEG_PATH"] = ffmpegPath;
+    process.env["POSTKIT_FFPROBE_PATH"] = ffprobePath;
+  }
+}
+
+async function clearSavedToolchainConfig(): Promise<void> {
+  await rm(getSavedToolchainConfigPath(), { force: true }).catch(() => {});
+  if (!hasExternalFfmpegEnv) {
+    delete process.env["POSTKIT_FFMPEG_PATH"];
+    delete process.env["POSTKIT_FFPROBE_PATH"];
+  }
+}
 
 function configureBundledFuseAlignPath(): void {
   if (process.env["POSTKIT_FUSEALIGN_PATH"]?.trim()) return;
@@ -202,12 +274,85 @@ function registerIpcHandlers(controller: AppUpdaterController): void {
           return Effect.runPromise(getToolchainStatus());
 
         case "ensureToolchain": {
+          const { targetDir } = (params ?? {}) as { targetDir?: string };
+          const normalizedTarget = targetDir?.trim() ? normalizeNativePath(targetDir) : undefined;
+          const installed = await Effect.runPromise(
+            ensureToolchain(
+              (progress) => {
+                sendEvent("toolchainProgress", progress);
+              },
+              normalizedTarget ? { targetDir: normalizedTarget } : undefined,
+            ),
+          );
+
+          const defaultDir = normalizeNativePath(resolveManagedBinDir());
+          const installedDir = normalizeNativePath(dirname(installed.ffmpegPath));
+          if (normalizedTarget || installedDir !== defaultDir) {
+            await saveToolchainConfig(installed.ffmpegPath, installed.ffprobePath);
+          } else {
+            await clearSavedToolchainConfig();
+          }
+
           await Effect.runPromise(
-            ensureToolchain((progress) => {
-              sendEvent("toolchainProgress", progress);
+            cleanupLegacyManagedBinDir({
+              ffmpegPath: installed.ffmpegPath,
+              ffprobePath: installed.ffprobePath,
             }),
           );
+
           return Effect.runPromise(getToolchainStatus());
+        }
+
+        case "pickToolchainInstallDir": {
+          const { startingFolder } = (params ?? {}) as { startingFolder?: string };
+          const result = await openDialog({
+            title: "Choose FFmpeg download folder",
+            defaultPath: findExistingStartFolder(startingFolder),
+            properties: ["openDirectory", "createDirectory"],
+          });
+          if (result.canceled) return null;
+          return result.filePaths[0] ?? null;
+        }
+
+        case "pickExistingFfmpeg": {
+          const { startingFolder } = (params ?? {}) as { startingFolder?: string };
+          const result = await openDialog({
+            title: "Select ffmpeg executable",
+            defaultPath: findExistingStartFolder(startingFolder),
+            properties: ["openFile"],
+            ...(process.platform === "win32"
+              ? {
+                  filters: [
+                    { name: "FFmpeg executable", extensions: ["exe"] },
+                    { name: "All files", extensions: ["*"] },
+                  ],
+                }
+              : {}),
+          });
+          if (result.canceled || result.filePaths.length === 0) {
+            return { cancelled: true as const };
+          }
+
+          const selectedPath = result.filePaths[0]!;
+          try {
+            const valid = await Effect.runPromise(validateToolchainSelection(selectedPath));
+            await saveToolchainConfig(valid.ffmpegPath, valid.ffprobePath);
+            await Effect.runPromise(
+              cleanupLegacyManagedBinDir({
+                ffmpegPath: valid.ffmpegPath,
+                ffprobePath: valid.ffprobePath,
+              }),
+            );
+            const status = await Effect.runPromise(getToolchainStatus());
+            return { cancelled: false as const, status };
+          } catch (err) {
+            const status = await Effect.runPromise(getToolchainStatus());
+            return {
+              cancelled: false as const,
+              status,
+              error: err instanceof Error ? err.message : String(err),
+            };
+          }
         }
 
         case "pickInputFiles": {
@@ -356,6 +501,9 @@ function registerIpcHandlers(controller: AppUpdaterController): void {
             }),
           );
 
+        case "uninstallWhisperBinary":
+          return Effect.runPromise(uninstallWhisperBinary());
+
         case "downloadWhisperModel": {
           const { modelId } = params as { modelId: WhisperModelId };
           return Effect.runPromise(
@@ -439,6 +587,9 @@ function registerIpcHandlers(controller: AppUpdaterController): void {
               sendEvent("separationSetupProgress", progress);
             }),
           );
+
+        case "uninstallBsRoformerBinary":
+          return Effect.runPromise(uninstallBsRoformerBinary());
 
         case "downloadSeparationModel": {
           const { modelId } = params as { modelId: SeparationModelId };
@@ -675,7 +826,7 @@ if (!hasSingleInstanceLock) {
     }
   });
 
-  void app.whenReady().then(() => {
+  void app.whenReady().then(async () => {
     electronApp.setAppUserModelId("com.postkit.app");
     configureBundledFuseAlignPath();
 
@@ -702,10 +853,26 @@ if (!hasSingleInstanceLock) {
     });
     const controller = updaterController;
 
+    // Restore saved custom FFmpeg path before registering IPC / opening the window
+    // so the renderer never races against toolchain.json loading.
+    await applySavedToolchainConfig().catch(() => {});
+
     registerIpcHandlers(controller);
 
-    // Pre-warm toolchain & hardware probe immediately so UI status resolves right away.
-    void Effect.runPromise(getToolchainStatus()).catch(() => {});
+    // Pre-warm toolchain status and remove any stale legacy per-app copy once ready.
+    void Effect.runPromise(getToolchainStatus())
+      .then((status) => {
+        if (status.ready) {
+          return Effect.runPromise(
+            cleanupLegacyManagedBinDir({
+              ffmpegPath: status.ffmpegPath,
+              ffprobePath: status.ffprobePath,
+            }),
+          );
+        }
+        return undefined;
+      })
+      .catch(() => {});
 
     createWindow();
 

@@ -32,6 +32,7 @@
     VideoCodec,
   } from "@postkit/media/rpc";
   import { onMount } from "svelte";
+  import { toast } from "svelte-sonner";
 
   import { Attachment } from "#lib/components/ui/attachment/index.js";
   import { Button } from "#lib/components/ui/button/index.js";
@@ -633,6 +634,19 @@
           activeJobId = null;
           cancelling = false;
           batchResult = res;
+          if (res.failedCount === 0) {
+            toast.success(
+              res.completedCount === 1
+                ? "Conversion complete"
+                : `Converted ${res.completedCount} videos`,
+            );
+          } else if (res.completedCount === 0) {
+            toast.error(
+              res.failedCount === 1 ? "Conversion failed" : `${res.failedCount} conversions failed`,
+            );
+          } else {
+            toast.warning(`Converted ${res.completedCount}, ${res.failedCount} failed`);
+          }
         }
       }),
       onRpcMessage("batchCancelled", ({ jobId }) => {
@@ -644,6 +658,7 @@
               ? { ...item, status: "cancelled", progress: null }
               : item,
           );
+          toast.info("Conversion cancelled");
         }
       }),
     ];

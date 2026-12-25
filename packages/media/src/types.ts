@@ -359,6 +359,7 @@ export interface SeparationDeviceOption {
 export interface VocalSeparatorStatus {
   readonly ready: boolean;
   readonly bsRoformerBinaryReady: boolean;
+  readonly bsRoformerBinarySource?: ToolchainSource;
   readonly bsRoformerBinaryPath?: string;
   readonly bsRoformerAutoInstallSupported: boolean;
   readonly executionProviders: string[];

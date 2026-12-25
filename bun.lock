@@ -11,7 +11,7 @@
     },
     "apps/desktop": {
       "name": "@postkit/desktop",
-      "version": "0.1.4",
+      "version": "0.2.0",
       "dependencies": {
         "@electron-toolkit/utils": "^4.0.0",
         "electron-updater": "^6.8.11",
@@ -68,7 +68,7 @@
     "shadcn-svelte": "^1.8.2",
     "svelte": "^5.63.0",
     "svelte-check": "^4.8.2",
-    "tailwind-variants": "^4.2.0",
+    "tailwind-variants": "^4.2.1",
     "tailwindcss": "^4.3.5",
     "tw-animate-css": "^1.5.0",
     "typescript": "npm:tsrs@latest",
@@ -810,7 +810,7 @@
 
     "tabbable": ["tabbable@6.5.3", "", {}, "sha512-j4SIctxVKG30ZFqT+NETm1f6NS5fiE6WGCXvwvwnUTKB1GptoRzY1oHbBroG2B7aAalbCOVwXZouUXqgbwnEAQ=="],
 
-    "tailwind-variants": ["tailwind-variants@4.2.0", "", {}, "sha512-t646tNEgcAzcn948eHKcWnNAOxxVW5mWZLMPw4R/KT3g5vqaWYXpPHw+7f+Owntxq4X4PZ5TCP2VnjylMynXsA=="],
+    "tailwind-variants": ["tailwind-variants@4.2.1", "", {}, "sha512-4U92TtVW/n4xrOdShUWTesdwCGZZjdjL8tuJRs0qGuVpRcgjMuYxv0o+MLhUQO9Tg+UR8PuhpAy9QNtkxUWf0g=="],
 
     "tailwindcss": ["tailwindcss@4.3.5", "", {}, "sha512-FcQk9BuffmEHJP2G0XmB2SplU1aLTI7j07Kunk+U74Ny+XiWOtzXz9aujFZ/avntw1e2cOv/3PkgzflQ7gX2vQ=="],
 

@@ -15,6 +15,7 @@ import type {
   SeparateResult,
   SeparationModelId,
   ToolchainStatus,
+  ToolId,
   TranscribeProgress,
   TranscribeResult,
   TranscribeStatus,
@@ -24,7 +25,54 @@ import type {
 
 export type * from "./types.js";
 
+export interface PremiereProject {
+  id: string;
+  name: string;
+}
+
+export type PremiereDestination = "root" | "current-bin";
+
+export interface PremiereReleaseInfo {
+  version: string | null;
+  cached?: boolean;
+  error?: string;
+}
+
+export interface PremiereStatus {
+  pluginVersion?: string;
+  enabled: boolean;
+  paired: boolean;
+  connected: boolean;
+  project: PremiereProject | null;
+  error?: string;
+}
+
+export interface PremiereHandoff {
+  id: string;
+  tool: ToolId;
+  project: PremiereProject;
+  filePaths: string[];
+}
+
+export type PremiereOutput =
+  | Pick<ConvertResult, "outputPath">
+  | Pick<SeparateResult, "stemPaths" | "vocalsPath" | "instrumentalPath" | "remuxedVideoPath">
+  | Pick<TranscribeResult, "outputPaths" | "segments">;
+
 export interface PostkitRequestMap {
+  getPremiereStatus: { params: undefined; response: PremiereStatus };
+  setPremiereEnabled: { params: { enabled: boolean }; response: PremiereStatus };
+  checkPremiereRelease: { params: { force: boolean }; response: PremiereReleaseInfo };
+  openPremiereInstaller: { params: { version: string }; response: void };
+  copyPremiereKey: { params: undefined; response: void };
+  finishPremiereHandoff: {
+    params: { id: string; count: number; error?: string };
+    response: void;
+  };
+  sendToPremiere: {
+    params: { projectId: string; output: PremiereOutput; destination: PremiereDestination };
+    response: void;
+  };
   getToolchainStatus: {
     params: undefined;
     response: ToolchainStatus;
@@ -174,6 +222,8 @@ export type PostkitRequestParams<K extends PostkitRequestName> = PostkitRequestM
 export type PostkitResponse<K extends PostkitRequestName> = PostkitRequestMap[K]["response"];
 
 export interface PostkitEventMap {
+  premiereStatus: PremiereStatus;
+  premiereHandoff: PremiereHandoff;
   toolchainProgress: InstallProgress;
   whisperSetupProgress: InstallProgress;
   separationSetupProgress: InstallProgress;

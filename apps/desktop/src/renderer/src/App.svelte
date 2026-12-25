@@ -4,6 +4,8 @@
   import type {
     AppUpdateState,
     InstallProgress,
+    PremiereHandoff,
+    PremiereProject,
     ToolchainStatus,
     ToolId,
   } from "@postkit/media/rpc";
@@ -20,6 +22,7 @@
   import { ScrollArea } from "#lib/components/ui/scroll-area/index.js";
   import { Toaster } from "#lib/components/ui/sonner/index.js";
   import { formatBytes } from "#lib/format.js";
+  import { premiere } from "#lib/premiere.svelte.js";
   import { desktopRpc, extractDroppedFilePaths, isDesktopRuntime, onRpcMessage } from "#lib/rpc.js";
   import HdrToSdrTool from "#lib/tools/HdrToSdrTool.svelte";
   import TranscribeTool from "#lib/tools/TranscribeTool.svelte";
@@ -152,17 +155,37 @@
     }
   }
 
-  async function dispatchPathsToTool(tool: ToolId, filePaths: string[]) {
-    if (filePaths.length === 0) return;
+  async function dispatchPathsToTool(tool: ToolId, filePaths: string[], project?: PremiereProject) {
+    if (filePaths.length === 0) return 0;
     await tick();
-    if (tool === "hdr-to-sdr") await hdrTool?.enqueuePaths(filePaths);
-    else if (tool === "vocal-separator") await separatorTool?.enqueuePaths(filePaths);
-    else if (tool === "transcribe") await transcribeTool?.enqueuePaths(filePaths);
+    const target =
+      tool === "hdr-to-sdr" ? hdrTool : tool === "vocal-separator" ? separatorTool : transcribeTool;
+    return (await target?.enqueuePaths(filePaths, project)) ?? 0;
   }
 
-  async function handleHandoff(tool: ToolId, filePaths: string[]) {
+  async function handleHandoff(tool: ToolId, filePaths: string[], project?: PremiereProject) {
     activeTool = tool;
-    await dispatchPathsToTool(tool, filePaths);
+    return dispatchPathsToTool(tool, filePaths, project);
+  }
+
+  async function receivePremiere({ id, tool, filePaths, project }: PremiereHandoff) {
+    let count = 0;
+    let error: string | undefined;
+    try {
+      if (!toolchain) await refreshToolchain();
+      if (!toolchainReady) throw new Error("Finish FFmpeg setup in PostKit, then send again.");
+      if (isUpdating || activeJobs[tool])
+        throw new Error("PostKit is busy. Wait for the current job or update to finish.");
+      globalError = null;
+      settingsOpen = false;
+      count = await handleHandoff(tool, filePaths, project);
+      if (!count)
+        error =
+          "No new clips added. Check the PostKit queue for duplicates, busy tools or unsupported media.";
+    } catch (err) {
+      error = err instanceof Error ? err.message : String(err);
+    }
+    await desktopRpc.finishPremiereHandoff({ id, count, error });
   }
 
   function hasDraggedFiles(event: DragEvent): boolean {
@@ -254,6 +277,11 @@
   onMount(() => {
     void refreshToolchain();
     void refreshUpdateState();
+    if (isDesktopRuntime) {
+      void desktopRpc.getPremiereStatus().then((status) => {
+        premiere.status = status;
+      });
+    }
 
     window.addEventListener("dragenter", handleWindowDragEnter);
     window.addEventListener("dragover", handleWindowDragOver);
@@ -261,6 +289,10 @@
     window.addEventListener("drop", handleWindowDrop);
 
     const unsubs = [
+      onRpcMessage("premiereStatus", (status) => {
+        premiere.status = status;
+      }),
+      onRpcMessage("premiereHandoff", (handoff) => void receivePremiere(handoff)),
       onRpcMessage("toolchainProgress", (p) => {
         installProgress = p;
       }),

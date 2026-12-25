@@ -16,6 +16,7 @@
   import { onMount } from "svelte";
   import { toast } from "svelte-sonner";
 
+  import PremiereSettings from "#lib/components/PremiereSettings.svelte";
   import { Badge } from "#lib/components/ui/badge/index.js";
   import { Button } from "#lib/components/ui/button/index.js";
   import { desktopRpc, isDesktopRuntime } from "#lib/rpc.js";
@@ -171,8 +172,12 @@
 <div class="flex flex-col gap-5">
   <header class="space-y-1">
     <h1 class="text-foreground text-lg font-semibold tracking-tight">Settings</h1>
-    <p class="text-muted-foreground text-xs">Configure PostKit dependencies and runtimes.</p>
+    <p class="text-muted-foreground text-xs">Configure integrations, dependencies and runtimes.</p>
   </header>
+
+  {#if isDesktopRuntime}
+    <PremiereSettings />
+  {/if}
 
   <section class="border-border bg-card flex flex-col gap-4 rounded-xl border p-4">
     <div class="flex items-start justify-between gap-3">

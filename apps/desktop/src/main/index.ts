@@ -47,12 +47,14 @@ import {
   type PostkitEventName,
   type PostkitEventPayload,
   type PostkitRequestName,
+  type PostkitRequestParams,
 } from "@postkit/media/rpc";
 import { Cause, Effect, Exit, Fiber } from "effect";
 import type { Cause as EffectCause, Exit as EffectExit, Fiber as EffectFiber } from "effect";
 import {
   app,
   BrowserWindow,
+  clipboard,
   dialog,
   ipcMain,
   Menu,
@@ -65,6 +67,8 @@ import {
 
 import icon from "../../resources/icon.png?asset";
 import { createElectronUpdaterBackend } from "./electron-updater.js";
+import { PremiereReleases } from "./premiere-release.js";
+import { PremiereBridge } from "./premiere.js";
 import type { SeparateWorkerEvent } from "./separate-worker.js";
 import { createAppUpdaterController } from "./updater.js";
 
@@ -265,11 +269,44 @@ async function cancelJobById(jobId?: string): Promise<{ cancelled: boolean }> {
   return { cancelled: true };
 }
 
-function registerIpcHandlers(controller: AppUpdaterController): void {
+function registerIpcHandlers(controller: AppUpdaterController, premiere: PremiereBridge): void {
+  const plugin = new PremiereReleases(join(app.getPath("userData"), "premiere-installers"));
   ipcMain.handle(
     POSTKIT_REQUEST_CHANNEL,
     async (_event, requestName: PostkitRequestName, params: unknown) => {
       switch (requestName) {
+        case "getPremiereStatus":
+          return premiere.status;
+
+        case "setPremiereEnabled":
+          return premiere.setEnabled(
+            (params as PostkitRequestParams<"setPremiereEnabled">).enabled,
+          );
+
+        case "copyPremiereKey":
+          clipboard.writeText(premiere.pairingKey);
+          return;
+
+        case "checkPremiereRelease":
+          return plugin.check((params as PostkitRequestParams<"checkPremiereRelease">).force);
+
+        case "openPremiereInstaller": {
+          const { version } = params as PostkitRequestParams<"openPremiereInstaller">;
+          const installer = await plugin.prepare(version, premiere.status.pluginVersion);
+          const error = await shell.openPath(installer);
+          if (error)
+            throw new Error(
+              "Could not open the installer. Install Adobe Creative Cloud Desktop and try again.",
+            );
+          return;
+        }
+
+        case "finishPremiereHandoff":
+          return premiere.finishHandoff(params as PostkitRequestParams<"finishPremiereHandoff">);
+
+        case "sendToPremiere":
+          return premiere.send(params as PostkitRequestParams<"sendToPremiere">);
+
         case "getToolchainStatus":
           return Effect.runPromise(getToolchainStatus());
 
@@ -857,7 +894,23 @@ if (!hasSingleInstanceLock) {
     // so the renderer never races against toolchain.json loading.
     await applySavedToolchainConfig().catch(() => {});
 
-    registerIpcHandlers(controller);
+    const premiere = new PremiereBridge({
+      configPath: join(app.getPath("userData"), "premiere.json"),
+      onStatus: (status) => sendEvent("premiereStatus", status),
+      onHandoff: (handoff) => {
+        if (!mainWindow || mainWindow.isDestroyed()) createWindow();
+        const window = mainWindow!;
+        if (window.isMinimized()) window.restore();
+        window.show();
+        window.focus();
+        const deliver = () => sendEvent("premiereHandoff", handoff);
+        if (window.webContents.isLoadingMainFrame())
+          window.webContents.once("did-finish-load", deliver);
+        else deliver();
+      },
+    });
+    registerIpcHandlers(controller, premiere);
+    app.once("before-quit", () => premiere.close());
 
     // Pre-warm toolchain status and remove any stale legacy per-app copy once ready.
     void Effect.runPromise(getToolchainStatus())
@@ -875,6 +928,7 @@ if (!hasSingleInstanceLock) {
       .catch(() => {});
 
     createWindow();
+    void premiere.restore();
 
     void controller.checkForUpdate().catch(() => {});
     updateCheckTimer = setInterval(() => {

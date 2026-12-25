@@ -1,0 +1,92 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <style>
+      body {
+        margin: 0;
+        padding: 12px;
+        overflow: auto;
+      }
+      .row {
+        display: flex;
+        flex-direction: row;
+        align-items: center;
+      }
+      .stack {
+        display: flex;
+        flex-direction: column;
+      }
+      #dot {
+        width: 7px;
+        height: 7px;
+        border-radius: 4px;
+        margin-right: 6px;
+      }
+      #connection {
+        flex-grow: 1;
+      }
+      #pair,
+      #session,
+      #actions {
+        display: none;
+      }
+      #selection {
+        font-weight: bold;
+        margin-top: 4px;
+      }
+      #note,
+      #help {
+        margin-top: 8px;
+      }
+      sp-heading,
+      sp-body,
+      sp-detail {
+        margin: 0;
+      }
+      sp-button,
+      sp-textfield {
+        margin: 8px 0 0;
+        width: 100%;
+      }
+      sp-divider {
+        margin: 10px 0;
+      }
+      .muted {
+        color: var(--uxp-host-text-color-secondary, #bdbdbd);
+      }
+    </style>
+  </head>
+  <body>
+    <div id="pair" class="stack">
+      <sp-heading size="S">Connect to PostKit</sp-heading>
+      <sp-body id="help" class="muted" size="S">
+        Copy the pairing key from PostKit under Settings → Premiere Pro.
+      </sp-body>
+      <sp-textfield id="key" placeholder="Paste pairing key"></sp-textfield>
+      <sp-button id="connect" variant="cta">Connect</sp-button>
+    </div>
+    <div id="session" class="stack">
+      <div class="row">
+        <div id="dot"></div>
+        <sp-body id="connection" size="S"></sp-body>
+        <sp-action-button id="disconnect" quiet>Disconnect</sp-action-button>
+      </div>
+      <sp-divider size="small"></sp-divider>
+      <sp-detail id="source" class="muted"></sp-detail>
+      <sp-body id="selection"></sp-body>
+      <div id="actions" class="stack">
+        <sp-body id="note" class="muted" size="S">
+          Sends whole source files without timeline trims or effects.
+        </sp-body>
+        <sp-button id="transcribe" variant="primary">Transcribe</sp-button>
+        <sp-button id="vocal-separator" variant="primary">Separate stems</sp-button>
+        <sp-button id="hdr-to-sdr" variant="primary">HDR to SDR</sp-button>
+      </div>
+      <sp-divider size="small"></sp-divider>
+      <sp-body id="destination" size="S" class="muted"></sp-body>
+    </div>
+    <sp-body id="message" size="S" style="margin-top: 10px"></sp-body>
+    <script src="panel.js"></script>
+  </body>
+</html>

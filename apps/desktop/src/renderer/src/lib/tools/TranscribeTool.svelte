@@ -16,11 +16,11 @@
   } from "@hugeicons/core-free-icons";
   import { HugeiconsIcon } from "@hugeicons/svelte";
   import type {
-    BatchTranscribeResult,
     CaptionMode,
     InstallProgress,
     MediaInfo,
     ParsedTranscriptFile,
+    PremiereProject,
     ProbeFileResult,
     ToolchainStatus,
     TranscribeDeviceId,
@@ -33,6 +33,7 @@
   import { onMount } from "svelte";
   import { toast } from "svelte-sonner";
 
+  import PremiereButton from "#lib/components/PremiereButton.svelte";
   import { Attachment } from "#lib/components/ui/attachment/index.js";
   import { Button } from "#lib/components/ui/button/index.js";
   import { Checkbox } from "#lib/components/ui/checkbox/index.js";
@@ -48,11 +49,13 @@
     normalizePathKey,
   } from "#lib/format.js";
   import { loadPreferences, savePreferences } from "#lib/preferences.js";
+  import { autoSendToPremiere } from "#lib/premiere.svelte.js";
   import { desktopRpc, isDesktopRuntime, onRpcMessage } from "#lib/rpc.js";
 
   interface QueueItem {
     id: string;
     media: MediaInfo;
+    premiereProject?: PremiereProject;
     status: "queued" | "running" | "completed" | "failed" | "cancelled";
     progress: TranscribeProgress | null;
     result: TranscribeResult | null;
@@ -177,7 +180,7 @@
   let probing = $state(false);
   let activeJobId = $state<string | null>(null);
   let cancelling = $state(false);
-  let batchResult = $state<BatchTranscribeResult | null>(null);
+  const repeatBatch = $derived(!queue.some((item) => item.status === "queued"));
   let errorMessage = $state<string | null>(null);
 
   $effect(() => {
@@ -420,7 +423,7 @@
     }
   }
 
-  function handleProbeResults(results: ProbeFileResult[]) {
+  function handleProbeResults(results: ProbeFileResult[], project?: PremiereProject): number {
     const valid: MediaInfo[] = [];
     const rejected: string[] = [];
 
@@ -436,16 +439,16 @@
       }
     }
 
+    const additions: QueueItem[] = [];
     if (valid.length > 0) {
-      batchResult = null;
       const existing = new Set(queue.map((q) => normalizePathKey(q.media.filePath)));
-      const additions: QueueItem[] = [];
       for (const media of valid) {
         const key = normalizePathKey(media.filePath);
         if (existing.has(key)) continue;
         existing.add(key);
         additions.push({
           id: crypto.randomUUID(),
+          premiereProject: project,
           media,
           status: "queued",
           progress: null,
@@ -464,35 +467,42 @@
     if (rejected.length > 0) {
       errorMessage = `Skipped: ${rejected.slice(0, 3).join(", ")}${rejected.length > 3 ? ` +${rejected.length - 3} more` : ""}`;
     }
+    return additions.length;
   }
 
-  export async function enqueuePaths(filePaths: string[]): Promise<void> {
-    if (!isDesktopRuntime || filePaths.length === 0) return;
+  export async function enqueuePaths(
+    filePaths: string[],
+    project?: PremiereProject,
+  ): Promise<number> {
+    if (!isDesktopRuntime || filePaths.length === 0) return 0;
 
-    const transcriptPaths = filePaths.filter(isTranscriptPath);
+    const transcriptPaths = project ? [] : filePaths.filter(isTranscriptPath);
     const mediaPaths = filePaths.filter((p) => !isTranscriptPath(p));
 
     if (transcriptPaths.length > 0 && mediaPaths.length === 0) {
       await openTranscriptFile(transcriptPaths[0]!);
-      return;
+      return 0;
     }
 
     if (!toolchainReady || probing || settingUp || deleting || activeJobId || isUpdating) {
-      return;
+      return 0;
     }
 
     errorMessage = null;
     probing = true;
     try {
+      let count = 0;
       if (mediaPaths.length > 0) {
         const probed = await desktopRpc.probeMediaFiles({ filePaths: mediaPaths });
-        handleProbeResults(probed);
+        count = handleProbeResults(probed, project);
       }
       if (transcriptPaths.length > 0) {
         await openTranscriptFile(transcriptPaths[0]!);
       }
+      return count;
     } catch (err) {
       errorMessage = err instanceof Error ? err.message : String(err);
+      return 0;
     } finally {
       probing = false;
     }
@@ -555,7 +565,6 @@
       activeViewerItemId = null;
       transcriptDialogOpen = false;
     }
-    if (queue.length === 0) batchResult = null;
   }
 
   function handleReset() {
@@ -563,27 +572,37 @@
     queue = [];
     activeViewerItemId = null;
     transcriptDialogOpen = false;
-    batchResult = null;
     errorMessage = null;
     searchQuery = "";
   }
 
   async function handleStart() {
-    if (!isDesktopRuntime || queue.length === 0 || activeJobId || !toolReady || isUpdating) return;
+    if (
+      !isDesktopRuntime ||
+      queue.length === 0 ||
+      probing ||
+      activeJobId ||
+      !toolReady ||
+      isUpdating
+    )
+      return;
     errorMessage = null;
-    batchResult = null;
 
-    queue = queue.map((item) => ({
-      ...item,
-      status: "queued",
-      progress: null,
-      result: null,
-      error: null,
-    }));
+    // Only an explicit repeat should process and send finished items again.
+    if (repeatBatch) {
+      queue = queue.map((item) => ({
+        ...item,
+        status: "queued",
+        progress: null,
+        result: null,
+        error: null,
+      }));
+    }
+    const pending = queue.filter((item) => item.status === "queued");
 
     try {
       const { jobId } = await desktopRpc.startBatchTranscribe({
-        items: queue.map((item) => ({
+        items: pending.map((item) => ({
           id: item.id,
           inputPath: item.media.filePath,
           outputDir: outputDir ?? dirNameOf(item.media.filePath),
@@ -659,7 +678,10 @@
       }),
       onRpcMessage("transcribeItemComplete", ({ jobId, itemId, ...res }) => {
         if (jobId === activeJobId) {
+          const item = queue.find((q) => q.id === itemId);
+          if (!item || item.status === "completed") return;
           updateItem(itemId, { status: "completed", progress: null, result: res });
+          void autoSendToPremiere(res, item.premiereProject);
         }
       }),
       onRpcMessage("transcribeItemError", ({ jobId, itemId, message }) => {
@@ -671,7 +693,6 @@
         if (jobId === activeJobId) {
           activeJobId = null;
           cancelling = false;
-          batchResult = res;
           if (res.failedCount === 0) {
             toast.success(
               res.completedCount === 1
@@ -962,9 +983,12 @@
                     {/if}
                   {/each}
                 </div>
-                <Button variant="secondary" size="sm" onclick={() => openTranscript(item.id)}>
-                  View transcript
-                </Button>
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <PremiereButton result={item.result} />
+                  <Button variant="secondary" size="sm" onclick={() => openTranscript(item.id)}>
+                    View transcript
+                  </Button>
+                </div>
               </div>
             {/if}
           </div>
@@ -974,7 +998,9 @@
           title={item.media.fileName}
           icon={isAudio ? FileAudioIcon : Video01Icon}
           badge={isAudio ? "Audio" : "Video → Audio"}
-          description={desc}
+          description={item.premiereProject
+            ? `${desc} · Premiere Pro · ${item.premiereProject.name}`
+            : desc}
           footer={item.status === "running" || item.error || item.result ? itemFooter : undefined}
         >
           {#snippet actions()}
@@ -1204,10 +1230,10 @@
         </Button>
         <Button
           class="px-3.5"
-          disabled={!toolReady || settingUp || isUpdating}
+          disabled={!toolReady || probing || settingUp || isUpdating}
           onclick={handleStart}
         >
-          {batchResult ? "Transcribe again" : "Transcribe"}
+          {repeatBatch ? "Transcribe again" : "Transcribe"}
         </Button>
       {/if}
     </div>
@@ -1313,6 +1339,9 @@
             </Button>
           {/if}
         {/each}
+        {#if viewedItem?.result || (standaloneTranscript?.format !== "txt" && activeTranscript.segments.length > 0)}
+          <PremiereButton result={activeTranscript} />
+        {/if}
       </Dialog.Footer>
     {/if}
   </Dialog.Content>

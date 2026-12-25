@@ -1,0 +1,15 @@
+{
+  "name": "@postkit/premiere",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "bun run check-types && bun run build.ts",
+    "check-types": "bun check --noEmit -p tsconfig.json",
+    "test": "bun test ./tests/",
+    "clean": "rm -rf dist"
+  },
+  "devDependencies": {
+    "@adobe/premierepro": "27.0.0",
+    "@types/bun": "^1.5.0"
+  }
+}

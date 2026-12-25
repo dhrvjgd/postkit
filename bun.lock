@@ -11,7 +11,7 @@
     },
     "apps/desktop": {
       "name": "@postkit/desktop",
-      "version": "0.2.1",
+      "version": "0.3.0",
       "dependencies": {
         "@electron-toolkit/utils": "^4.0.0",
         "electron-updater": "^6.8.11",
@@ -57,6 +57,13 @@
         "typescript": "catalog:",
       },
     },
+    "plugins/premiere": {
+      "name": "@postkit/premiere",
+      "devDependencies": {
+        "@adobe/premierepro": "27.0.0",
+        "@types/bun": "^1.5.0",
+      },
+    },
   },
   "catalog": {
     "@hugeicons/core-free-icons": "^4.5.1",
@@ -81,6 +88,8 @@
     },
   },
   "packages": {
+    "@adobe/premierepro": ["@adobe/premierepro@27.0.0", "", {}, "sha512-DgbwVvQVpOYlMJ8H1wNDTcMRzzoCtCRwPPfOVP1jdRa6qPJvfQN3QviBHPoi9Dl8zParTEV+dK6DFVMFvd6NSg=="],
+
     "@babel/code-frame": ["@babel/code-frame@7.29.20", "", { "dependencies": { "@babel/helper-validator-identifier": "^7.29.20", "js-tokens": "^4.0.0", "picocolors": "^1.1.1" } }, "sha512-ftjFDL2cqMzvvK/x59SijatQjZM4E3T3bPdE7SyLerjEKvoVwQ6KZHGNqadPM75GWCIWNf6oH5HhF+0zP1bVIA=="],
 
     "@babel/compat-data": ["@babel/compat-data@7.29.17", "", {}, "sha512-pC/HCNB1loXYCLB9S7FDieWKJiXH8LJTUGFvVAm+7hWUKBjL07EcvVITNH9KlXdS/TTSbChZHZCYx/yag6LbRw=="],
@@ -192,6 +201,8 @@
     "@postkit/desktop": ["@postkit/desktop@workspace:apps/desktop"],
 
     "@postkit/media": ["@postkit/media@workspace:packages/media"],
+
+    "@postkit/premiere": ["@postkit/premiere@workspace:plugins/premiere"],
 
     "@rolldown/binding-android-arm-eabi": ["@rolldown/binding-android-arm-eabi@1.2.19", "", { "os": "android", "cpu": "arm" }, "sha512-e+Ebe0WT+9tbXmNKPIiC8YrWAHYwug3m6i4p3rZGGulfZri1jtI4HslT+OZnFf/OIHowWF71DTlHwXBP2SiA7A=="],
 

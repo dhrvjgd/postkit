@@ -1,10 +1,3 @@
-declare module "premierepro" {
-  import type { premierepro } from "@adobe/premierepro";
-
-  const ppro: premierepro;
-  export default ppro;
-}
-
 declare module "uxp" {
   export interface UxpEntrypoints {
     setup(options: {

@@ -122,7 +122,7 @@ test("a project switch while resolving the bin, disconnect or invalid path cance
 
 // Exercise the actual entrypoint, button wiring and transport in a simulated UXP context,
 // using the same bundled panel.js that ships in the CCX.
-async function panel(ppro: unknown, respond: (route: string) => any): Promise<any> {
+async function loadPanel(ppro: unknown, respond: (route: string) => any, ready = true) {
   const bundled = await Bun.build({
     entrypoints: [import.meta.dir + "/../src/panel.ts"],
     target: "browser",
@@ -180,7 +180,7 @@ async function panel(ppro: unknown, respond: (route: string) => any): Promise<an
   }
   let hooks: any;
   const secureStorage = {
-    getItem: async () => null,
+    getItem: mock(async () => null),
     setItem: mock(async () => {}),
     removeItem: mock(async () => {}),
   };
@@ -195,9 +195,13 @@ async function panel(ppro: unknown, respond: (route: string) => any): Promise<an
   };
   const timers = new Map<number, () => unknown>();
   const modules: Record<string, unknown> = { uxp, premierepro: ppro };
+  const events = new EventTarget();
   runInNewContext(code, {
     require: (name: string) => modules[name],
-    document: { getElementById: (id: string) => controls[id] },
+    document: {
+      getElementById: (id: string) => (ready ? controls[id] : null),
+      addEventListener: events.addEventListener.bind(events),
+    },
     XMLHttpRequest: XHR,
     console,
     setTimeout: (fn: () => unknown, ms: number) => {
@@ -206,13 +210,73 @@ async function panel(ppro: unknown, respond: (route: string) => any): Promise<an
     },
     clearTimeout: (ms: number) => timers.delete(ms),
   });
+  const finishLoading = () => {
+    ready = true;
+    events.dispatchEvent(new Event("DOMContentLoaded"));
+  };
+  return { controls, hooks, requests, secureStorage, timers, finishLoading };
+}
+
+async function panel(ppro: unknown, respond: (route: string) => any) {
+  const loaded = await loadPanel(ppro, respond);
+  const { controls, hooks } = loaded;
   hooks.show();
   controls.key.value = key;
   controls.connect.click();
-  return { controls, hooks, requests, secureStorage, timers };
+  return loaded;
 }
 
 const flush = () => new Promise((resolve) => setImmediate(resolve));
+
+test("pairing works when Premiere shows the panel before the controls exist", async () => {
+  const { ppro } = host();
+  const { hooks, controls, finishLoading, requests } = await loadPanel(
+    ppro,
+    () => ({ request: null }),
+    false,
+  );
+  hooks.show();
+  finishLoading();
+  expect(controls.pair.style.display).toBe("flex");
+  expect(controls.session.style.display).toBe("none");
+  expect(controls.connect.disabled).toBe(false);
+  controls.key.value = key;
+  controls.connect.click();
+  await flush();
+  expect(requests).toHaveLength(1);
+  expect(controls.connection.textContent).toBe("Connected");
+  hooks.hide();
+});
+
+test("the pairing form is usable without an initial show callback", async () => {
+  const { controls, hooks } = await loadPanel(host().ppro, () => null);
+  expect(controls.pair.style.display).toBe("flex");
+  controls.key.value = "";
+  controls.connect.click();
+  expect(controls.message.textContent).toContain("32-character key");
+  hooks.hide();
+  hooks.show();
+  expect(controls.message.textContent).toBe("");
+});
+
+test("finishing startup while hidden waits for the next show before restoring a key", async () => {
+  const { hooks, finishLoading, secureStorage } = await loadPanel(host().ppro, () => null, false);
+  hooks.show();
+  hooks.hide();
+  finishLoading();
+  expect(secureStorage.getItem).not.toHaveBeenCalled();
+  hooks.show();
+  hooks.show();
+  expect(secureStorage.getItem).toHaveBeenCalledTimes(1);
+});
+
+test("a missing Premiere API leaves the pairing form visible with an error", async () => {
+  const { controls, requests } = await panel(undefined, () => null);
+  expect(controls.pair.style.display).toBe("flex");
+  expect(controls.session.style.display).toBe("none");
+  expect(controls.message.textContent).toBeTruthy();
+  expect(requests).toHaveLength(0);
+});
 
 test("pair, follow a timeline selection, send, and close without leaving listeners", async () => {
   const { ppro, listeners } = host([], [{ getProjectItem: async () => clip("/Edit/voice.wav") }]);

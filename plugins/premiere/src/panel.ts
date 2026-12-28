@@ -1,4 +1,4 @@
-import ppro from "premierepro";
+import type { premierepro } from "@adobe/premierepro";
 import { entrypoints, storage, versions } from "uxp";
 
 import {
@@ -26,6 +26,7 @@ const keyName = "postkit-pairing-key";
 const validKey = /^[0-9a-f]{32}$/;
 
 interface Session {
+  ppro: premierepro;
   key: string;
   saveKey: boolean;
   revision: number;
@@ -39,7 +40,8 @@ interface Session {
 }
 
 let session: Session | undefined;
-let visible = false;
+let panelState: "loading" | "open" | "closed" = "loading";
+let boundButton: HTMLButtonElement | undefined;
 
 const errorMessage = (error: unknown, fallback: string): string =>
   error instanceof Error && error.message ? error.message : fallback;
@@ -103,7 +105,7 @@ function refresh(source?: SelectionSource): void {
     let next: Selection | null = null;
     let error: string | undefined;
     try {
-      next = await getSelection(ppro, await activeProject(ppro), source);
+      next = await getSelection(current.ppro, await activeProject(current.ppro), source);
     } catch (err) {
       error = errorMessage(err, "Could not read the selection. Select the clips again.");
     }
@@ -116,7 +118,7 @@ function refresh(source?: SelectionSource): void {
 async function send(tool: Tool): Promise<void> {
   const current = session;
   if (!current?.connected || !current.selection || current.sending) return;
-  const selection = current.selection;
+  const { selection, ppro } = current;
   const revision = current.revision;
   current.sending = true;
   renderSelection(selection);
@@ -154,7 +156,7 @@ async function receive(current: Session, request: ImportRequest): Promise<void> 
   const { id } = request;
   const result: { id: string; error?: string } = { id };
   try {
-    await importOutputs(ppro, request, () => current === session);
+    await importOutputs(current.ppro, request, () => current === session);
     if (current === session) {
       message(
         request.destination === "current-bin"
@@ -178,7 +180,7 @@ async function receive(current: Session, request: ImportRequest): Promise<void> 
 async function poll(current: Session): Promise<void> {
   let delay = 1500;
   try {
-    const project = projectInfo(await activeProject(ppro));
+    const project = projectInfo(await activeProject(current.ppro));
     if (current !== session) return;
     const { request } = await post<{ request: ImportRequest | null }>(current.key, "poll", {
       project,
@@ -225,9 +227,24 @@ async function poll(current: Session): Promise<void> {
 }
 
 function connect(key: string, saveKey: boolean): void {
-  if (!visible || session) return;
+  if (panelState !== "open" || session) return;
   if (!validKey.test(key)) {
     message("Paste the 32-character key from PostKit.");
+    return;
+  }
+  try {
+    // Load the native host module directly, only once the user needs it.
+    const ppro: premierepro = require("premierepro");
+    session = {
+      ppro,
+      key,
+      saveKey,
+      revision: 0,
+      selection: null,
+      unwatch: watchSelection(ppro, refresh),
+    };
+  } catch (error) {
+    message(errorMessage(error, "Could not access Premiere Pro. Restart Premiere and try again."));
     return;
   }
   show("pair", false);
@@ -238,7 +255,6 @@ function connect(key: string, saveKey: boolean): void {
   byId("destination").textContent = "";
   message("");
   renderSelection(null);
-  session = { key, saveKey, revision: 0, selection: null, unwatch: watchSelection(ppro, refresh) };
   void poll(session);
 }
 
@@ -259,32 +275,42 @@ function disconnect(): void {
   show("pair", true);
 }
 
+function bindControls(button: HTMLButtonElement): void {
+  button.addEventListener("click", () => connect(byId<HTMLInputElement>("key").value.trim(), true));
+  byId("disconnect").addEventListener("click", disconnect);
+  for (const tool of tools) byId(tool).addEventListener("click", () => void send(tool));
+  button.disabled = false;
+  boundButton = button;
+}
+
 async function openPanel(): Promise<void> {
-  if (visible) return;
-  visible = true;
+  // The panel callback and HTML parsing can finish in either order.
+  if (!document.getElementById("message") || panelState === "open") return;
+  const button = byId<HTMLButtonElement>("connect");
+  if (boundButton !== button) bindControls(button);
+  panelState = "open";
   show("session", false);
   show("pair", true);
   message("");
-  const bytes = await storage.secureStorage.getItem(keyName).catch(() => null);
-  if (bytes?.length === 32) connect(String.fromCharCode(...bytes), false);
+  try {
+    const bytes = await storage.secureStorage.getItem(keyName);
+    if (bytes?.length === 32) connect(String.fromCharCode(...bytes), false);
+  } catch {
+    // Pairing manually still works without a saved key.
+  }
 }
 
 function closePanel(): void {
-  visible = false;
+  panelState = "closed";
   stop();
 }
-
-byId("connect").addEventListener("click", () =>
-  connect(byId<HTMLInputElement>("key").value.trim(), true),
-);
-byId("disconnect").addEventListener("click", disconnect);
-for (const tool of tools) byId(tool).addEventListener("click", () => void send(tool));
 
 entrypoints.setup({
   plugin: { destroy: closePanel },
   panels: {
     postkit: {
       show() {
+        if (panelState === "closed") panelState = "loading";
         void openPanel();
       },
       hide: closePanel,
@@ -292,3 +318,12 @@ entrypoints.setup({
     },
   },
 });
+
+// This single-panel plugin can start as soon as its document is ready.
+if (document.getElementById("message")) {
+  void openPanel();
+} else {
+  document.addEventListener("DOMContentLoaded", () => {
+    if (panelState === "loading") void openPanel();
+  });
+}

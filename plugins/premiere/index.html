@@ -26,7 +26,6 @@
       #connection {
         flex-grow: 1;
       }
-      #pair,
       #session,
       #actions {
         display: none;
@@ -64,7 +63,7 @@
         Copy the pairing key from PostKit under Settings → Premiere Pro.
       </sp-body>
       <sp-textfield id="key" placeholder="Paste pairing key"></sp-textfield>
-      <sp-button id="connect" variant="cta">Connect</sp-button>
+      <sp-button id="connect" variant="cta" disabled>Connect</sp-button>
     </div>
     <div id="session" class="stack">
       <div class="row">
@@ -86,7 +85,9 @@
       <sp-divider size="small"></sp-divider>
       <sp-body id="destination" size="S" class="muted"></sp-body>
     </div>
-    <sp-body id="message" size="S" style="margin-top: 10px"></sp-body>
+    <sp-body id="message" size="S" style="margin-top: 10px">
+      Starting PostKit… If this message stays visible, restart Premiere Pro.
+    </sp-body>
     <script src="panel.js"></script>
   </body>
 </html>

@@ -4,7 +4,7 @@ Desktop toolkit for local transcription, stem separation, and HDR → SDR video 
 
 ## Features
 
-- **Premiere Pro integration** with a selection-aware UXP panel and manual or automatic imports into the Project panel.
+- **Premiere Pro integration** with a UXP panel for sending clips to PostKit and returning results to the Project panel or timeline.
 - **Color-accurate HDR → SDR tone mapping** using Vulkan `libplacebo` when available, with automatic CPU `zscale` + `tonemap` fallback (`Natural`, `BT.2446a`, `Spline`, `Hable`, `BT.2390`, `Mobius`, `Reinhard`).
 - **Hardware & software encoding** supporting **NVIDIA** (`nvenc`), **Intel** (`qsv` / `vaapi`), **AMD** (`amf` / `vaapi`), **Apple** (`videotoolbox`), and **CPU** (`libx264`, `libx265`, `prores_ks`), plus hardware-accelerated decoding (`-hwaccel auto`).
 - **Formats & quality tiers**: `MP4`, `MKV`, and `MOV`, with `H.264`, `H.265`, and `ProRes 422` codecs across `Lossless`, `High`, `Balanced`, and `Low` presets.
@@ -17,13 +17,17 @@ Desktop toolkit for local transcription, stem separation, and HDR → SDR video 
 1. Open PostKit and go to **Settings → Premiere Pro → Enable**. Choose **Install plugin** to download it from GitHub Releases, then confirm installation in Creative Cloud Desktop.
 2. In Premiere Pro 25.6 or later, open **Window → UXP Plugins → PostKit**. Choose **Copy pairing key** in PostKit Settings, paste it into the panel, and click **Connect**. Keep both apps and the panel open.
 3. Select local audio or video in the Project panel or timeline. Under **Send to PostKit**, choose **Transcribe**, **Separate stems**, or **HDR to SDR** for video. PostKit opens the appropriate queue so you can review models, formats, stems, and output location before starting.
-4. Choose **Send to Premiere Pro** on any completed result, including files you added directly to PostKit. Premiere imports captions, stems, remuxed video, or converted video into the active project. The default destination is the project root. Choose **Current import bin** in Settings to use Premiere's insertion bin at import time. Neither option edits a sequence.
+4. Choose **Send to Premiere Pro** on any completed result, including files you added directly to PostKit. Under **Settings → Premiere Pro**, choose an **Import destination** and an **Import bin**. The bin defaults to the project root. **Current import bin** uses Premiere's insertion bin at import time.
+
+**Project panel** is the default and leaves sequences unchanged. **Timeline** requires plugin v1.1.0 or later and an open sequence. It also places audio and video on new tracks at the active sequence's playhead when the import starts. Stems from one result start together. Drag SRT captions from the Project panel onto the timeline to create a caption track.
 
 **Send on completion** defaults to **Manual only**. **Jobs from Premiere Pro** automatically returns finished items when their original project is active. **All jobs** also imports local results into the project active at completion. If the panel disconnects or the original project changes, open the intended project and send manually. Check the Project panel before retrying an unconfirmed import.
 
 The plugin uses whole source files. Timeline trims, effects, and track mixes are excluded. Linked audio and video referencing the same file are queued once. Each selection supports up to 100 distinct online source files on local drives. The panel skips bins, stills, merged clips, and multicam clips. Transcripts return as [SRT caption files](https://helpx.adobe.com/ca/premiere/desktop/add-text-images/insert-captions/import-caption-file-from-third-party-service.html). If you didn't export SRT, PostKit writes a separate timed SRT beside the transcript when sending. Keep imported files in place so Premiere can find them.
 
-The connection is opt-in and uses a pairing key on `127.0.0.1:47831`. The panel exchanges local paths and project identifiers with PostKit. **Disconnect** in the panel forgets its key. **Disable** in PostKit stops the listener and revokes the key. If pairing fails, check that the port is free. [Adobe documents HTTP restrictions on macOS](https://developer.adobe.com/premiere/uxp/resources/recipes/network/). Loopback connectivity there is unverified.
+The plugin connects only to `http://localhost:47831`. PostKit listens on the local computer’s IPv4 and, when available, IPv6 loopback addresses. The panel uses a pairing key to exchange local paths and project identifiers with PostKit. **Disconnect** in the panel forgets its key. **Disable** in PostKit stops the listeners and revokes the key.
+
+If Premiere reports “Manifest entry not found” during pairing, update PostKit first, then update the plugin in **Settings → Premiere Pro** and reopen the panel. Older desktop builds reject the plugin’s `localhost` address. If the connection still fails, check that port 47831 is free. [Adobe documents HTTP restrictions on macOS](https://developer.adobe.com/premiere/uxp/resources/recipes/network/). Loopback connectivity there is unverified.
 
 ### Plugin updates
 

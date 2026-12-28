@@ -32,6 +32,8 @@ function host(selected: any[] = [], tracks: any[] = []): any {
   const listeners = new Map<string, () => void>();
   const ppro: any = {
     Project: { getActiveProject: async () => active },
+    ProjectItem: { cast: (item: unknown) => item },
+    FolderItem: { cast: (item: unknown) => item },
     ProjectUtils: { getSelection: async () => ({ getItems: async () => selected }) },
     ClipProjectItem: { cast: (item: unknown) => item },
     Constants: {
@@ -99,6 +101,98 @@ test("uses the current import bin only when requested", async () => {
   expect(active.getActiveSequence).not.toHaveBeenCalled();
 });
 
+function timelineHost() {
+  const { ppro, active, root } = host();
+  const sequence = {
+    guid: "sequence-a",
+    getPlayerPosition: async () => ({ ticks: "2500" }),
+    getVideoTrackCount: async () => 2,
+    getAudioTrackCount: async () => 3,
+  };
+  const old = clip(request.filePaths[0]!, { getId: () => "old" });
+  const items = request.filePaths.map((path, i) =>
+    clip(path.replaceAll("\\", "/").toLowerCase(), { getId: () => String(i) }),
+  );
+  const children = [old];
+  root.getItems = async () => children;
+  active.importFiles.mockImplementation(async () => {
+    children.push(...items.slice().reverse());
+    return true;
+  });
+  active.getActiveSequence.mockResolvedValue(sequence);
+  active.lockedAccess = (callback: () => void) => callback();
+  const addAction = mock(() => true);
+  active.executeTransaction = mock((callback: (actions: any) => void) => {
+    callback({ addAction });
+    return true;
+  });
+  const insert = mock((...args: unknown[]) => args);
+  ppro.SequenceEditor = { getEditor: () => ({ createInsertProjectItemAction: insert }) };
+  return { ppro, active, root, sequence, items, insert, addAction };
+}
+
+const timelineRequest = { ...request, timeline: true };
+
+test("timeline aligns new stems at the playhead in one undoable edit", async () => {
+  const { ppro, active, items, insert, addAction } = timelineHost();
+  await premiere.importOutputs(ppro, timelineRequest, () => true);
+  expect(active.executeTransaction).toHaveBeenCalledTimes(1);
+  expect(insert.mock.calls).toEqual([
+    [items[0], { ticks: "2500" }, 2, 3, true],
+    [items[1], { ticks: "2500" }, 2, 4, true],
+  ]);
+  expect(addAction).toHaveBeenCalledTimes(2);
+});
+
+test("timeline uses the chosen bin and matches video by path", async () => {
+  const { ppro, active, root, items, insert } = timelineHost();
+  const bin = { name: "Mix" };
+  active.getInsertionBin = async () => bin;
+  ppro.FolderItem = { cast: mock(() => root) };
+  const filePaths = ["C:\\Mix\\video.mov"];
+  items.splice(0, items.length, clip(filePaths[0]!, { getId: () => "video" }));
+  await premiere.importOutputs(
+    ppro,
+    { ...timelineRequest, filePaths, destination: "current-bin" },
+    () => true,
+  );
+  expect(active.importFiles).toHaveBeenCalledWith(filePaths, true, bin, false);
+  expect(ppro.FolderItem.cast).toHaveBeenCalledWith(bin);
+  expect(insert).toHaveBeenCalledWith(items[0], { ticks: "2500" }, 2, 3, true);
+});
+
+test("timeline needs an open sequence before importing", async () => {
+  const { ppro, active } = timelineHost();
+  active.getActiveSequence.mockResolvedValue(null);
+  await expect(premiere.importOutputs(ppro, timelineRequest, () => true)).rejects.toThrow(
+    "Open a sequence",
+  );
+  expect(active.importFiles).not.toHaveBeenCalled();
+});
+
+test("a changed sequence or missing new clip leaves the import in the Project panel", async () => {
+  for (const reason of ["sequence", "missing", "disconnect"]) {
+    const { ppro, active, items, insert, sequence } = timelineHost();
+    if (reason === "sequence")
+      active.getActiveSequence.mockResolvedValueOnce(sequence).mockResolvedValue({ guid: "other" });
+    if (reason === "missing") items.shift();
+    const connected = () => reason !== "disconnect" || !active.importFiles.mock.calls.length;
+    await expect(premiere.importOutputs(ppro, timelineRequest, connected)).rejects.toThrow(
+      "Project panel",
+    );
+    expect(active.importFiles).toHaveBeenCalledTimes(1);
+    expect(insert).not.toHaveBeenCalled();
+  }
+});
+
+test("a failed timeline transaction reports the partial import", async () => {
+  const { ppro, active } = timelineHost();
+  active.executeTransaction.mockReturnValue(false);
+  await expect(premiere.importOutputs(ppro, timelineRequest, () => true)).rejects.toThrow(
+    "timeline edit",
+  );
+});
+
 test("a project switch while resolving the bin, disconnect or invalid path cancels import", async () => {
   const { ppro, active } = host();
   await expect(premiere.importOutputs(ppro, request, () => false)).rejects.toThrow("changed");
@@ -158,6 +252,10 @@ async function loadPanel(ppro: unknown, respond: (route: string) => any, ready =
     onerror: (() => void) | null = null;
     ontimeout: (() => void) | null = null;
     open(method: string, url: string) {
+      // Reject a URL the installed plugin did not declare, before it can reach PostKit.
+      if (!manifest.requiredPermissions.network.domains.includes(new URL(url).origin)) {
+        throw new Error("Permission denied to the url " + url + ". Manifest entry not found.");
+      }
       this.method = method;
       this.url = url;
     }
@@ -173,7 +271,7 @@ async function loadPanel(ppro: unknown, respond: (route: string) => any, ready =
       });
       const reply = respond(this.url.split("/").pop()!);
       if (!reply) return this.onerror?.();
-      this.status = reply.error ? 401 : 200;
+      this.status = reply.status ?? (reply.error ? 401 : 200);
       this.response = reply;
       this.onload?.();
     }
@@ -208,6 +306,7 @@ async function loadPanel(ppro: unknown, respond: (route: string) => any, ready =
       addEventListener: events.addEventListener.bind(events),
     },
     XMLHttpRequest: XHR,
+    Error,
     console,
     setTimeout: (fn: () => unknown, ms: number) => {
       timers.set(ms, fn);
@@ -232,6 +331,34 @@ async function panel(ppro: unknown, respond: (route: string) => any) {
 }
 
 const flush = () => new Promise((resolve) => setImmediate(resolve));
+
+test("the panel declares only the local PostKit origin and can poll it", async () => {
+  const { controls, requests } = await panel(host().ppro, () => ({ request: null }));
+  await flush();
+  expect(controls.message.textContent).toBe("");
+  expect(controls.connection.textContent).toBe("Connected");
+  expect(manifest.requiredPermissions.network.domains).toEqual(["http://localhost:47831"]);
+  expect(requests[0].url).toBe("http://localhost:47831/v1/poll");
+});
+
+test("an older desktop rejecting localhost prompts an update without losing the key", async () => {
+  // An OPTIONS preflight failure can hide the HTTP status from XMLHttpRequest.
+  for (const failure of [{ status: 403, error: "Invalid origin." }, null]) {
+    let updated = false;
+    const { controls, timers, secureStorage, hooks } = await panel(host().ppro, () =>
+      updated ? { request: null } : failure,
+    );
+    await flush();
+    expect(controls.message.textContent).toMatch(/update the PostKit desktop app/i);
+    expect(secureStorage.removeItem).not.toHaveBeenCalled();
+    updated = true;
+    timers.get(1500)!();
+    await flush();
+    expect(controls.connection.textContent).toBe("Connected");
+    expect(controls.message.textContent).toBe("");
+    hooks.hide();
+  }
+});
 
 test("UXP accepts the plugin hooks and enables Connect before pairing", async () => {
   const { controls, requests } = await loadPanel(host().ppro, () => ({
@@ -305,9 +432,9 @@ test("pair, follow a timeline selection, send, and close without leaving listene
   expect(secureStorage.setItem).toHaveBeenCalledWith("postkit-pairing-key", key);
   expect(requests[0]).toEqual({
     method: "POST",
-    url: "http://127.0.0.1:47831/v1/poll",
+    url: "http://localhost:47831/v1/poll",
     headers: { Authorization: "Bearer " + key, "Content-Type": "application/json" },
-    body: { project, pluginVersion: manifest.version },
+    body: { project, pluginVersion: manifest.version, supportsTimeline: true },
   });
   listeners.get("timeline")!();
   await timers.get(70)!();

@@ -92,8 +92,7 @@
         {/if}
       </div>
       <p class="text-muted-foreground text-xs">
-        Send source clips to PostKit and import finished files into the Project panel. Your timeline
-        stays unchanged.
+        Use PostKit in Premiere Pro to transcribe clips, separate audio stems, and convert HDR footage to SDR.
       </p>
     </div>
     <Button
@@ -124,7 +123,7 @@
           </p>
           <p class="text-muted-foreground">
             {#if checking}
-              Checking GitHub…
+              Checking for updates…
             {:else if release?.version}
               {#if release.cached}
                 Cached installer · v{release.version}
@@ -133,7 +132,7 @@
               {:else if comparison !== null && comparison < 0}
                 Newer than the latest compatible release
               {:else}
-                v{release.version} available on GitHub
+                v{release.version} available
               {/if}
             {/if}
           </p>
@@ -217,13 +216,32 @@
         <span class="text-xs font-medium">Import destination</span>
         <Select.Root
           type="single"
+          value={premiere.timeline ? "timeline" : "project"}
+          onValueChange={(value) => {
+            if (value === "project" || value === "timeline")
+              setPremiereOptions({ timeline: value === "timeline" });
+          }}
+        >
+          <Select.Trigger size="sm" class="w-48 text-xs" aria-label="Import destination">
+            {premiere.timeline ? "Timeline" : "Project panel"}
+          </Select.Trigger>
+          <Select.Content>
+            <Select.Item value="project" label="Project panel" class="text-xs" />
+            <Select.Item value="timeline" label="Timeline" class="text-xs" />
+          </Select.Content>
+        </Select.Root>
+      </div>
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <span class="text-xs font-medium">Import bin</span>
+        <Select.Root
+          type="single"
           value={premiere.destination}
           onValueChange={(value) => {
             if (value === "root" || value === "current-bin")
               setPremiereOptions({ destination: value });
           }}
         >
-          <Select.Trigger size="sm" class="w-48 text-xs" aria-label="Import destination">
+          <Select.Trigger size="sm" class="w-48 text-xs" aria-label="Import bin">
             {premiere.destination === "root" ? "Project root" : "Current import bin"}
           </Select.Trigger>
           <Select.Content>
@@ -232,16 +250,24 @@
           </Select.Content>
         </Select.Root>
       </div>
-      <p class="text-muted-foreground text-xs leading-relaxed">
-        {#if premiere.autoSend === "off"}
-          Use Send to Premiere Pro on any finished result to import it into the active project.
+      <p class="text-muted-foreground text-xs leading-relaxed" aria-live="polite">
+        <span class="text-foreground font-medium">Note:</span>
+        {#if premiere.timeline}
+          {#if status.connected && !status.supportsTimeline}
+            Update the PostKit plugin to use the timeline.
+          {:else}
+            Premiere adds audio and video to new tracks at the playhead in the active sequence.
+          {/if}
+          Drag SRT captions from the Project panel onto the timeline.
+        {:else if premiere.autoSend === "off"}
+          Choose “Send to Premiere Pro” on a finished result to add it to the selected bin.
+          Transcripts appear as SRT captions.
         {:else}
-          Premiere jobs return only when their original project is active.
+          To receive results automatically, keep the Premiere project you started from active.
           {premiere.autoSend === "all"
-            ? "Other jobs go to the project active when they finish."
-            : "Other jobs stay manual."}
+            ? "Other results go to the active project."
+            : "Send other results manually."}
         {/if}
-        Transcripts use SRT. PostKit creates a copy alongside the export if needed.
       </p>
     </div>
   {/if}

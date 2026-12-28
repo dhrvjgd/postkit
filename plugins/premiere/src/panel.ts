@@ -47,10 +47,11 @@ const errorMessage = (error: unknown, fallback: string): string =>
   error instanceof Error && error.message ? error.message : fallback;
 
 // UXP supports XHR timeouts even on hosts without AbortController.
-function post<T>(key: string, route: string, body: unknown): Promise<T> {
+function post<T>(key: string, route: "poll" | "send" | "result", body: unknown): Promise<T> {
   return new Promise<T>((resolve, reject) => {
     const xhr = new XMLHttpRequest();
-    xhr.open("POST", "http://127.0.0.1:47831/v1/" + route);
+    // UXP can reject numeric hosts. Keep this origin identical to the manifest permission.
+    xhr.open("POST", "http://localhost:47831/v1/" + route);
     xhr.setRequestHeader("Authorization", "Bearer " + key);
     xhr.setRequestHeader("Content-Type", "application/json");
     xhr.responseType = "json";
@@ -60,15 +61,22 @@ function post<T>(key: string, route: string, body: unknown): Promise<T> {
       if (xhr.status >= 200 && xhr.status < 300 && response) {
         resolve(response as T);
       } else {
-        const error = new Error(response?.error || "Unexpected response from PostKit.") as Error & {
-          status?: number;
-        };
+        const reason =
+          xhr.status === 403 && response?.error === "Invalid origin."
+            ? "Update the PostKit desktop app to allow this local connection."
+            : response?.error || "Unexpected response from PostKit.";
+        const error = new Error(reason) as Error & { status?: number };
         error.status = xhr.status;
         reject(error);
       }
     };
     xhr.ontimeout = () => reject(new Error("PostKit timed out. Check the queue in PostKit."));
-    xhr.onerror = () => reject(new Error("Open PostKit and enable Premiere Pro in Settings."));
+    xhr.onerror = () =>
+      reject(
+        new Error(
+          "Open PostKit and enable Premiere Pro in Settings. If it’s already enabled, update the PostKit desktop app.",
+        ),
+      );
     xhr.send(JSON.stringify(body));
   });
 }
@@ -159,9 +167,11 @@ async function receive(current: Session, request: ImportRequest): Promise<void> 
     await importOutputs(current.ppro, request, () => current === session);
     if (current === session) {
       message(
-        request.destination === "current-bin"
-          ? "Imported into the current bin."
-          : "Imported into the project root.",
+        request.timeline
+          ? "Added to the timeline at the playhead."
+          : request.destination === "current-bin"
+            ? "Imported into the current bin."
+            : "Imported into the project root.",
       );
     }
   } catch (error) {
@@ -185,6 +195,7 @@ async function poll(current: Session): Promise<void> {
     const { request } = await post<{ request: ImportRequest | null }>(current.key, "poll", {
       project,
       pluginVersion: versions.plugin,
+      supportsTimeline: true,
     });
     if (current !== session) return;
     if (!current.connected || current.projectId !== project?.id) {

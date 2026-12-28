@@ -14,7 +14,7 @@ import type {
 import { checkMediaFile, premiereFiles } from "./premiere-output.js";
 import { isPluginVersion } from "./premiere-release.js";
 
-const HOST = "127.0.0.1";
+const IPV4_LOOPBACK = "127.0.0.1";
 const PORT = 47831;
 const PANEL_TIMEOUT = 7500;
 const IMPORT_TIMEOUT = 45000;
@@ -27,7 +27,10 @@ type ImportRequest = {
   projectId: string;
   filePaths: string[];
   destination: PremiereDestination;
+  timeline?: boolean;
 };
+
+const timelineUpdate = "Update the plugin in PostKit Settings → Premiere Pro to use the timeline.";
 
 interface PendingImport {
   request: ImportRequest;
@@ -71,10 +74,11 @@ async function readBody(req: IncomingMessage): Promise<Record<string, unknown>> 
 }
 
 export class PremiereBridge {
-  private server?: Server;
+  private servers: Server[] = [];
   private pairing?: Pairing;
   private error?: string;
   private project: PremiereProject | null = null;
+  private supportsTimeline = false;
   private expiry?: ReturnType<typeof setTimeout>;
   private handoff?: { id: string; finish: (result: HandoffResult) => void };
   private imports = new Map<string, PendingImport>();
@@ -86,6 +90,7 @@ export class PremiereBridge {
       enabled: Boolean(this.pairing),
       paired: Boolean(this.pairing?.paired),
       pluginVersion: this.pairing?.pluginVersion,
+      supportsTimeline: this.supportsTimeline,
       connected: Boolean(this.expiry),
       project: this.project,
       error: this.error,
@@ -93,12 +98,12 @@ export class PremiereBridge {
   }
 
   get pairingKey(): string {
-    if (!this.pairing || !this.server?.listening) throw new Error("Enable Premiere Pro first.");
+    if (!this.pairing || !this.port) throw new Error("Enable Premiere Pro first.");
     return this.pairing.key;
   }
 
   get port(): number {
-    return (this.server?.address() as AddressInfo | null)?.port ?? 0;
+    return (this.servers[0]?.address() as AddressInfo | null)?.port ?? 0;
   }
 
   async restore(): Promise<void> {
@@ -132,32 +137,46 @@ export class PremiereBridge {
       this.close();
     } else {
       if (!this.pairing) this.savePairing({ key: randomBytes(16).toString("hex"), paired: false });
-      if (!this.server) await this.listen();
+      if (!this.servers.length) await this.listen();
     }
     return this.status;
   }
 
   private async listen() {
-    const server = createServer({ requestTimeout: 10000, headersTimeout: 10000 }, (req, res) => {
-      void this.handle(req, res);
-    });
-    this.server = server;
-    const port = this.options.port ?? PORT;
-    await new Promise<void>((resolve) => {
-      server.on("error", () => {
-        this.error = `Could not listen on ${HOST}:${port}. Close any app using that port and retry.`;
-        this.close();
-        this.options.onStatus(this.status);
-        resolve();
+    // localhost may resolve to either family. Bind only the two loopback interfaces.
+    let port = this.options.port ?? PORT;
+    for (const host of [IPV4_LOOPBACK, "::1"]) {
+      const server = createServer({ requestTimeout: 10000, headersTimeout: 10000 }, (req, res) => {
+        void this.handle(req, res);
       });
-      server.listen(port, HOST, resolve);
-    });
+      this.servers.push(server);
+      await new Promise<void>((resolve) => {
+        server.once("close", resolve);
+        server.on("error", (err: NodeJS.ErrnoException) => {
+          if (!this.servers.includes(server)) return resolve();
+          if (host === "::1" && (err.code === "EADDRNOTAVAIL" || err.code === "EAFNOSUPPORT")) {
+            // IPv6 is disabled on this machine.
+            this.servers.pop();
+          } else {
+            this.error = `Could not listen on localhost:${port}. Close any app using that port and retry.`;
+            this.close();
+            this.options.onStatus(this.status);
+          }
+          resolve();
+        });
+        server.listen(port, host, resolve);
+      });
+      if (!this.servers.includes(server)) return;
+      port = this.port; // Reuse the OS-assigned port when tests request port 0.
+    }
   }
 
   close() {
-    this.server?.close();
-    this.server?.closeAllConnections();
-    this.server = undefined;
+    for (const server of this.servers) {
+      server.close();
+      server.closeAllConnections();
+    }
+    this.servers = [];
     this.disconnect();
     if (this.handoff)
       this.finishHandoff({ id: this.handoff.id, count: 0, error: "PostKit closed." });
@@ -167,14 +186,19 @@ export class PremiereBridge {
     clearTimeout(this.expiry);
     this.expiry = undefined;
     this.project = null;
+    this.supportsTimeline = false;
     for (const entry of this.imports.values()) {
       // Premiere can be busy indexing files and pause its polls during an import.
       if (keepDelivered && entry.delivered) continue;
-      entry.finish("Premiere Pro disconnected. Check the Project panel before sending again.");
+      entry.finish("Premiere Pro disconnected. Check your project before sending again.");
     }
   }
 
-  private poll(project: PremiereProject | null, reportedVersion: unknown) {
+  private poll(
+    project: PremiereProject | null,
+    reportedVersion: unknown,
+    supportsTimeline: boolean,
+  ) {
     const pairing = this.pairing;
     const pluginVersion = isPluginVersion(reportedVersion)
       ? reportedVersion
@@ -182,6 +206,7 @@ export class PremiereBridge {
     const versionChanged = pluginVersion !== pairing?.pluginVersion;
     const changed =
       versionChanged ||
+      this.supportsTimeline !== supportsTimeline ||
       !this.expiry ||
       this.project?.id !== project?.id ||
       this.project?.name !== project?.name;
@@ -189,6 +214,7 @@ export class PremiereBridge {
       this.savePairing({ ...pairing, paired: true, pluginVersion });
     }
     this.project = project;
+    this.supportsTimeline = supportsTimeline;
     clearTimeout(this.expiry);
     this.expiry = setTimeout(() => {
       this.disconnect(true);
@@ -203,6 +229,11 @@ export class PremiereBridge {
         entry.finish("The active Premiere Pro project changed. Send again from PostKit.");
         continue;
       }
+      // Older panels silently ignore extra fields. Never let one acknowledge a timeline edit.
+      if (entry.request.timeline && !supportsTimeline) {
+        entry.finish(timelineUpdate);
+        continue;
+      }
       entry.delivered = true;
       return entry.request;
     }
@@ -213,11 +244,15 @@ export class PremiereBridge {
     projectId,
     output,
     destination,
+    timeline,
   }: PostkitRequestParams<"sendToPremiere">): Promise<void> {
     if (!this.project || this.project.id !== projectId)
       throw new Error("Check the active Premiere Pro project.");
     const filePaths = await premiereFiles(output);
+    // A different panel may have connected while the files were being checked.
     if (this.project?.id !== projectId) throw new Error("The active Premiere Pro project changed.");
+    const insert = timeline === true && !("outputPaths" in output);
+    if (insert && !this.supportsTimeline) throw new Error(timelineUpdate);
     const id = randomUUID();
     return new Promise((resolve, reject) => {
       const finish = (error?: string) => {
@@ -227,10 +262,10 @@ export class PremiereBridge {
         else resolve();
       };
       const timeout = setTimeout(() => {
-        finish("No confirmation from Premiere Pro. Check the Project panel before sending again.");
+        finish("No confirmation from Premiere Pro. Check your project before sending again.");
       }, IMPORT_TIMEOUT);
       this.imports.set(id, {
-        request: { id, projectId, filePaths, destination },
+        request: { id, projectId, filePaths, destination, timeline: insert || undefined },
         delivered: false,
         finish,
       });
@@ -252,7 +287,7 @@ export class PremiereBridge {
     }
     const paths = [...new Set<string>(filePaths)];
     await Promise.all(paths.map(checkMediaFile));
-    if (!this.server?.listening) throw new Error("Premiere Pro integration is disabled.");
+    if (!this.port) throw new Error("Premiere Pro integration is disabled.");
     if (this.handoff) throw new Error("PostKit is reading another selection. Try again shortly.");
     const id = randomUUID();
     const { promise, resolve } = Promise.withResolvers<HandoffResult>();
@@ -277,9 +312,10 @@ export class PremiereBridge {
       res.writeHead(status, { "Content-Type": "application/json", "Cache-Control": "no-store" });
       res.end(JSON.stringify(data));
     };
-    const origin = req.headers.origin;
+    const { host, origin } = req.headers;
+    // UXP uses localhost. Older panels use the numeric loopback address.
     if (
-      req.headers.host !== `${HOST}:${this.port}` ||
+      (host !== `localhost:${this.port}` && host !== `${IPV4_LOOPBACK}:${this.port}`) ||
       (origin && origin !== "null" && !origin.startsWith("uxp://"))
     ) {
       return reply(403, { error: "Invalid origin." });
@@ -306,6 +342,7 @@ export class PremiereBridge {
             request: this.poll(
               body.project === null ? null : readProject(body.project),
               body.pluginVersion,
+              body.supportsTimeline === true,
             ),
           });
         case "/v1/send":

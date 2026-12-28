@@ -2,9 +2,12 @@ import type {
   AudioClipTrackItem,
   ClipProjectItem,
   Constants,
+  FolderItem,
   premierepro,
   Project,
   ProjectItem,
+  Sequence,
+  TickTime,
   VideoClipTrackItem,
 } from "@adobe/premierepro";
 
@@ -40,6 +43,7 @@ export interface ImportRequest {
   projectId: string;
   filePaths: string[];
   destination?: string;
+  timeline?: boolean;
 }
 
 type ClipWithChannelCount = ClipProjectItem & {
@@ -168,6 +172,82 @@ export function watchSelection(
   };
 }
 
+function mediaPath(path: string): string {
+  return /^[a-z]:/i.test(path) ? path.replace(/\\/g, "/").toLowerCase() : path;
+}
+
+async function prepareTimeline(project: Project, bin: FolderItem) {
+  const sequence = await project.getActiveSequence();
+  if (!sequence) throw new Error("Open a sequence in Premiere Pro and send again.");
+  const playhead = await sequence.getPlayerPosition();
+  const existing = new Set((await bin.getItems()).map((item) => item.getId()));
+  return { sequence, playhead, bin, existing };
+}
+
+async function importedItems(
+  ppro: premierepro,
+  bin: FolderItem,
+  existing: Set<string>,
+  paths: string[],
+) {
+  // importFiles returns only a boolean. Match new items by full path, never by display name.
+  const imported = new Map<string, ProjectItem>();
+  for (const item of await bin.getItems()) {
+    if (existing.has(item.getId())) continue;
+    try {
+      const path = await ppro.ClipProjectItem.cast(item).getMediaFilePath();
+      if (path) imported.set(mediaPath(path), item);
+    } catch {
+      // A bin or another non-media item may have appeared during the import.
+    }
+  }
+  return paths.map((path) => {
+    const item = imported.get(mediaPath(path));
+    if (!item) throw new Error("Could not locate all imported clips.");
+    return item;
+  });
+}
+
+async function insertAtPlayhead(
+  ppro: premierepro,
+  project: Project,
+  sequence: Sequence,
+  playhead: TickTime,
+  items: ProjectItem[],
+  connected: () => boolean,
+) {
+  const videoTrack = await sequence.getVideoTrackCount();
+  const audioTrack = await sequence.getAudioTrackCount();
+  const active = await activeProject(ppro);
+  if (
+    !active ||
+    projectInfo(active).id !== projectInfo(project).id ||
+    (await active.getActiveSequence())?.guid.toString() !== sequence.guid.toString() ||
+    !connected()
+  ) {
+    throw new Error("The connection, project, or sequence changed.");
+  }
+
+  const editor = ppro.SequenceEditor.getEditor(sequence);
+  let inserted = false;
+  project.lockedAccess(() => {
+    inserted = project.executeTransaction((compound) => {
+      // Target new tracks and limit ripple to those tracks. Related stems share one start time.
+      for (const [index, item] of items.entries()) {
+        const action = editor.createInsertProjectItemAction(
+          item,
+          playhead,
+          videoTrack,
+          audioTrack + index,
+          true,
+        );
+        if (!compound.addAction(action)) throw new Error("Premiere rejected a timeline edit.");
+      }
+    }, "Add PostKit results to timeline");
+  });
+  if (!inserted) throw new Error("Premiere could not complete the timeline edit.");
+}
+
 export async function importOutputs(
   ppro: premierepro,
   request: ImportRequest,
@@ -188,13 +268,26 @@ export async function importOutputs(
   const bin =
     request.destination === "current-bin"
       ? await project.getInsertionBin()
-      : await project.getRootItem();
+      : ppro.ProjectItem.cast(await project.getRootItem());
+  if (!bin) throw new Error("Choose an import bin in Premiere Pro.");
+  const timeline =
+    request.timeline === true ? await prepareTimeline(project, ppro.FolderItem.cast(bin)) : null;
   const current = await activeProject(ppro);
   if (!connected() || !current || projectInfo(current).id !== projectId) {
     throw new Error("The connection or active project changed. Send again.");
   }
-  // importFiles targets a project bin. This works without an open sequence.
-  if (!bin || !(await project.importFiles(filePaths, true, bin as ProjectItem, false))) {
+  if (!(await project.importFiles(filePaths, true, bin, false))) {
     throw new Error("Premiere could not import the files. Check their format and location.");
+  }
+  if (!timeline) return;
+  try {
+    const items = await importedItems(ppro, timeline.bin, timeline.existing, filePaths);
+    await insertAtPlayhead(ppro, project, timeline.sequence, timeline.playhead, items, connected);
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : "Timeline placement failed.";
+    throw new Error(
+      `Files imported into the Project panel. ${reason} Check the timeline before retrying.`,
+      { cause: error },
+    );
   }
 }

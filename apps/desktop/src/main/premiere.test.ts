@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdtemp, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { networkInterfaces, tmpdir } from "node:os";
 import { join } from "node:path";
 
 import type { PremiereHandoff, PremiereProject, PremiereStatus } from "@postkit/media/rpc";
@@ -32,7 +32,7 @@ function createBridge() {
 }
 
 async function post(route: string, body: unknown, headers: Record<string, string> = {}) {
-  const response = await fetch(`http://127.0.0.1:${bridge.port}/v1/${route}`, {
+  const response = await fetch(`http://localhost:${bridge.port}/v1/${route}`, {
     method: "POST",
     headers: {
       Authorization: `Bearer ${bridge.pairingKey}`,
@@ -50,16 +50,20 @@ async function post(route: string, body: unknown, headers: Record<string, string
   return { status: response.status, data };
 }
 
-async function poll(active: PremiereProject | null = project, pluginVersion?: unknown) {
-  const { status, data } = await post("poll", { project: active, pluginVersion });
+async function poll(
+  active: PremiereProject | null = project,
+  pluginVersion?: unknown,
+  supportsTimeline = false,
+) {
+  const { status, data } = await post("poll", { project: active, pluginVersion, supportsTimeline });
   expect(status).toBe(200);
   return data.request;
 }
 
-async function nextRequest() {
+async function nextRequest(supportsTimeline = false) {
   // The IPC handler checks file existence before publishing the import.
   for (let i = 0; i < 20; i++) {
-    const request = await poll();
+    const request = await poll(project, undefined, supportsTimeline);
     if (request) return request;
     await Bun.sleep(5);
   }
@@ -82,6 +86,48 @@ afterEach(async () => {
 });
 
 describe("Premiere Pro connection", () => {
+  test("localhost works over both available loopback addresses", async () => {
+    await bridge.setEnabled(true);
+    const port = bridge.port;
+    const addresses = ["127.0.0.1"];
+    if (
+      Object.values(networkInterfaces())
+        .flat()
+        .some((entry) => entry?.address === "::1")
+    )
+      addresses.push("[::1]");
+    for (const address of addresses) {
+      const response = await fetch(`http://${address}:${port}/v1/poll`, {
+        method: "POST",
+        headers: {
+          Host: `localhost:${port}`,
+          Authorization: `Bearer ${bridge.pairingKey}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ project }),
+      });
+      expect(response.status).toBe(200);
+      expect(await response.json()).toEqual({ request: null });
+    }
+  });
+
+  test("allows the panel's localhost and legacy IPv4 hosts only on the bridge port", async () => {
+    await bridge.setEnabled(true);
+    const origin = { Origin: "uxp://com.postkit.premiere" };
+    for (const host of [
+      "localhost",
+      "localhost:0",
+      `localhost.example.org:${bridge.port}`,
+      "127.0.0.1:0",
+    ]) {
+      expect((await post("poll", { project }, { ...origin, Host: host })).status).toBe(403);
+    }
+    expect(bridge.status.paired).toBe(false);
+    expect((await post("poll", { project }, origin)).status).toBe(200);
+    const legacy = { ...origin, Host: `127.0.0.1:${bridge.port}` };
+    expect((await post("poll", { project }, legacy)).status).toBe(200);
+  });
+
   test("requires explicit enablement and pairing, persists paired status, and revokes the key", async () => {
     expect(bridge.status.enabled).toBe(false);
     expect(bridge.port).toBe(0);
@@ -198,6 +244,51 @@ describe("Premiere Pro connection", () => {
     await nextRequest();
     await bridge.setEnabled(false);
     await disconnected;
+  });
+
+  test("timeline edits only go to panels that support them, even after a reconnect", async () => {
+    await bridge.setEnabled(true);
+    const params = {
+      projectId: project.id,
+      output: { outputPath: audio },
+      destination: "current-bin" as const,
+      timeline: true,
+    };
+    await poll(project, "1.0.1");
+    await expect(bridge.send(params)).rejects.toThrow("Update the plugin");
+    await poll(project, "1.1.0", true);
+    expect(bridge.status.supportsTimeline).toBe(true);
+    const done = bridge.send(params);
+    const request = await nextRequest(true);
+    expect(request).toMatchObject({
+      timeline: true,
+      destination: "current-bin",
+      filePaths: [audio],
+    });
+    await post("result", { id: request.id });
+    await done;
+    const failed = expect(bridge.send(params)).rejects.toThrow("Update the plugin");
+    expect(await poll(project, "1.0.1")).toBeNull();
+    await failed;
+    expect(bridge.status.supportsTimeline).toBe(false);
+  });
+
+  test("SRT results always use the selected bin without editing a sequence", async () => {
+    await bridge.setEnabled(true);
+    await poll();
+    const srt = join(dir, "captions.srt");
+    await writeFile(srt, "captions");
+    const done = bridge.send({
+      projectId: project.id,
+      output: { outputPaths: { srt }, segments: [] },
+      destination: "current-bin",
+      timeline: true,
+    });
+    const request = await nextRequest();
+    expect(request).toMatchObject({ filePaths: [srt], destination: "current-bin" });
+    expect(request).not.toHaveProperty("timeline");
+    await post("result", { id: request.id });
+    await done;
   });
 });
 

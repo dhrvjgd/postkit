@@ -11,15 +11,20 @@ import { loadPreferences, savePreferences } from "#lib/preferences.js";
 import { desktopRpc } from "#lib/rpc.js";
 
 const preferenceKey = "postkit.premiere";
-const saved = loadPreferences(preferenceKey, { autoSend: "off", destination: "root" });
+const saved = loadPreferences(preferenceKey, {
+  autoSend: "off",
+  destination: "root",
+  timeline: false,
+});
 export type AutoSend = "off" | "premiere" | "all";
 
-type Settings = { autoSend: AutoSend; destination: PremiereDestination };
+type Settings = { autoSend: AutoSend; destination: PremiereDestination; timeline: boolean };
 
 export const premiere = $state<Settings & { status: PremiereStatus }>({
   status: { enabled: false, paired: false, connected: false, project: null },
   autoSend: saved.autoSend === "premiere" || saved.autoSend === "all" ? saved.autoSend : "off",
   destination: saved.destination === "current-bin" ? "current-bin" : "root",
+  timeline: saved.timeline === true,
 });
 
 export function setPremiereOptions(options: Partial<Settings>) {
@@ -27,6 +32,7 @@ export function setPremiereOptions(options: Partial<Settings>) {
   savePreferences(preferenceKey, {
     autoSend: premiere.autoSend,
     destination: premiere.destination,
+    timeline: premiere.timeline,
   });
 }
 
@@ -47,6 +53,11 @@ function resultKey(output: PremiereOutput) {
 
 export function sendingToPremiere(output: PremiereOutput) {
   return sending.has(resultKey(output));
+}
+
+export function usesTimeline(output: PremiereOutput) {
+  // UXP can import SRT files but cannot create a caption track.
+  return premiere.timeline && !("outputPaths" in output);
 }
 
 export function autoSendToPremiere(output: PremiereOutput, source?: PremiereProject) {
@@ -79,12 +90,18 @@ export async function sendToPremiere(output: PremiereOutput) {
             segments: output.outputPaths.srt ? [] : output.segments,
           }
         : output;
+    const timeline = usesTimeline(output);
     await desktopRpc.sendToPremiere({
       projectId: project.id,
       destination: premiere.destination,
+      timeline,
       output: $state.snapshot(payload),
     });
-    toast.success(`Imported into “${project.name}” in Premiere Pro`);
+    toast.success(
+      timeline
+        ? `Added to the timeline in “${project.name}”`
+        : `Imported into the Project panel in “${project.name}”`,
+    );
   } catch (err) {
     const text = err instanceof Error ? err.message : String(err);
     toast.error(text.replace(/^Error invoking remote method .*?: Error: /, ""));

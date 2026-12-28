@@ -40,6 +40,7 @@ export interface PremiereReleaseInfo {
 
 export interface PremiereStatus {
   pluginVersion?: string;
+  supportsTimeline?: boolean;
   enabled: boolean;
   paired: boolean;
   connected: boolean;
@@ -70,7 +71,12 @@ export interface PostkitRequestMap {
     response: void;
   };
   sendToPremiere: {
-    params: { projectId: string; output: PremiereOutput; destination: PremiereDestination };
+    params: {
+      projectId: string;
+      output: PremiereOutput;
+      destination: PremiereDestination;
+      timeline?: boolean;
+    };
     response: void;
   };
   getToolchainStatus: {

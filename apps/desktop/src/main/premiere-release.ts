@@ -137,7 +137,7 @@ export class PremiereReleases {
       if (!this.selected)
         return {
           version: null,
-          error: "No compatible Premiere Pro plugin is available on GitHub yet.",
+          error: "No compatible Premiere Pro plugin is available yet.",
         };
       this.nextCheck = Date.now() + CHECK_INTERVAL;
       return { version: this.selected.version };
@@ -147,7 +147,7 @@ export class PremiereReleases {
       return {
         version: this.selected?.version ?? null,
         cached: Boolean(this.selected),
-        error: "Couldn’t check GitHub for plugin updates. Try again later.",
+        error: "Couldn’t check for plugin updates. Try again later.",
       };
     }
   }
@@ -163,7 +163,7 @@ export class PremiereReleases {
     const path = this.path(installer);
     if (await this.isCached(installer)) return path;
     if (!installer.size)
-      throw new Error("The cached installer is unavailable. Reconnect to GitHub and retry.");
+      throw new Error("The cached installer is unavailable. Check your connection and try again.");
     const bytes = await download(this.request, installer);
     await mkdir(this.directory, { recursive: true });
     const temporary = join(this.directory, `${randomUUID()}.tmp`);

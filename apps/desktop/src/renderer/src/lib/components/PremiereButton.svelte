@@ -4,7 +4,7 @@
   import type { PremiereOutput } from "@postkit/media/rpc";
 
   import { Button } from "#lib/components/ui/button/index.js";
-  import { premiere, sendingToPremiere, sendToPremiere } from "#lib/premiere.svelte.js";
+  import { premiere, sendingToPremiere, sendToPremiere, usesTimeline } from "#lib/premiere.svelte.js";
 
   let { result }: { result: PremiereOutput } = $props();
   const pending = $derived(sendingToPremiere(result));
@@ -16,9 +16,11 @@
     size="sm"
     variant="outline"
     disabled={pending}
-    title={target
-      ? `Import into the ${premiere.destination === "root" ? "root" : "current bin"} of “${target.name}”`
-      : "Open a project and connect the PostKit panel in Premiere Pro"}
+    title={!target
+      ? "Open a project and connect the PostKit panel in Premiere Pro"
+      : usesTimeline(result)
+        ? `Add to the timeline at the playhead in “${target.name}”`
+        : `Import into the ${premiere.destination === "root" ? "root" : "current bin"} of “${target.name}”`}
     onclick={(event) => {
       event.stopPropagation();
       void sendToPremiere(result);

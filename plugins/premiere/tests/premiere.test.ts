@@ -189,7 +189,12 @@ async function loadPanel(ppro: unknown, respond: (route: string) => any, ready =
     versions: { plugin: manifest.version, uxp: "uxp-8.1.0" },
     entrypoints: {
       setup: (options: any) => {
+        // UXP rejects the entire registration if a plugin object omits create.
+        if (options.plugin && typeof options.plugin.create !== "function") {
+          throw new Error("UXP requires plugin.create");
+        }
         hooks = options.panels[manifest.entrypoints[0]!.id];
+        options.plugin?.create();
       },
     },
   };
@@ -227,6 +232,19 @@ async function panel(ppro: unknown, respond: (route: string) => any) {
 }
 
 const flush = () => new Promise((resolve) => setImmediate(resolve));
+
+test("UXP accepts the plugin hooks and enables Connect before pairing", async () => {
+  const { controls, requests } = await loadPanel(host().ppro, () => ({
+    request: null,
+  }));
+  expect(controls.message.textContent).toBe("");
+  expect(controls.connect.disabled).toBe(false);
+  expect(requests).toHaveLength(0);
+  controls.key.value = key;
+  controls.connect.click();
+  await flush();
+  expect(controls.connection.textContent).toBe("Connected");
+});
 
 test("pairing works when Premiere shows the panel before the controls exist", async () => {
   const { ppro } = host();

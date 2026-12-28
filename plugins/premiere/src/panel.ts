@@ -305,8 +305,19 @@ function closePanel(): void {
   stop();
 }
 
+// UXP requires create when registering plugin-level lifecycle hooks.
+function createPlugin(): void {
+  if (document.getElementById("message")) {
+    void openPanel();
+  } else {
+    document.addEventListener("DOMContentLoaded", () => {
+      if (panelState === "loading") void openPanel();
+    });
+  }
+}
+
 entrypoints.setup({
-  plugin: { destroy: closePanel },
+  plugin: { create: createPlugin, destroy: closePanel },
   panels: {
     postkit: {
       show() {
@@ -318,12 +329,3 @@ entrypoints.setup({
     },
   },
 });
-
-// This single-panel plugin can start as soon as its document is ready.
-if (document.getElementById("message")) {
-  void openPanel();
-} else {
-  document.addEventListener("DOMContentLoaded", () => {
-    if (panelState === "loading") void openPanel();
-  });
-}

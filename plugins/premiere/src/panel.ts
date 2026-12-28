@@ -32,6 +32,7 @@ interface Session {
   revision: number;
   connected?: boolean;
   sending?: boolean;
+  refreshing?: boolean;
   selection: Selection | null;
   projectId?: string | null;
   unwatch: () => void;
@@ -103,21 +104,31 @@ function renderSelection(selection: Selection | null, error?: string): void {
   }
 }
 
-function refresh(source?: SelectionSource): void {
+function refresh(trigger?: SelectionSource | "poll"): void {
+  const background = trigger === "poll";
   const current = session;
   if (!current) return;
-  clearTimeout(current.refreshTimer);
-  current.selection = null;
-  const revision = ++current.revision;
+  // A poll must never cancel an event refresh or invalidate a send in progress.
+  if (background && (current.refreshTimer !== undefined || current.sending)) return;
+  const previous = current.selection;
+  if (!background) {
+    clearTimeout(current.refreshTimer);
+    current.refreshing = true;
+    current.revision++;
+  }
+  const revision = current.revision;
   current.refreshTimer = setTimeout(async () => {
     let next: Selection | null = null;
     let error: string | undefined;
     try {
-      next = await getSelection(current.ppro, await activeProject(current.ppro), source);
+      next = await getSelection(current.ppro, await activeProject(current.ppro), trigger, previous);
     } catch (err) {
       error = errorMessage(err, "Could not read the selection. Select the clips again.");
     }
     if (current !== session || current.revision !== revision) return;
+    current.refreshTimer = undefined;
+    current.refreshing = false;
+    if (background && (current.sending || (next === previous && !error))) return;
     current.selection = next;
     renderSelection(next, error);
   }, 70);
@@ -125,7 +136,7 @@ function refresh(source?: SelectionSource): void {
 
 async function send(tool: Tool): Promise<void> {
   const current = session;
-  if (!current?.connected || !current.selection || current.sending) return;
+  if (!current?.connected || !current.selection || current.refreshing || current.sending) return;
   const { selection, ppro } = current;
   const revision = current.revision;
   current.sending = true;
@@ -135,7 +146,7 @@ async function send(tool: Tool): Promise<void> {
     const filePaths = pathsForTool(selection, tool);
     const active = await activeProject(ppro);
     const project = projectInfo(active);
-    const fresh = active ? await getSelection(ppro, active, selection.source) : null;
+    const fresh = await getSelection(ppro, active, undefined, selection);
     if (current !== session) return;
     if (
       !filePaths.length ||
@@ -143,7 +154,7 @@ async function send(tool: Tool): Promise<void> {
       revision !== current.revision ||
       JSON.stringify(pathsForTool(fresh, tool)) !== JSON.stringify(filePaths)
     ) {
-      if (revision === current.revision) refresh(selection.source);
+      if (revision === current.revision) refresh();
       throw new Error("The selection changed. Review the files and send again.");
     }
     const reply = await post<{ count: number }>(current.key, "send", { tool, project, filePaths });
@@ -205,6 +216,8 @@ async function poll(current: Session): Promise<void> {
       byId("dot").style.backgroundColor = "#4ecc8d";
       message("");
       refresh();
+    } else if (project) {
+      refresh("poll");
     }
     byId("destination").textContent = project
       ? "Returns go to " + project.name + "."

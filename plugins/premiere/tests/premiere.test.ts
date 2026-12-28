@@ -15,7 +15,12 @@ const request = {
 const key = "a".repeat(32);
 
 function clip(path: string, fields: Record<string, unknown> = {}): any {
-  return { getMediaFilePath: async () => path, isOffline: async () => false, ...fields };
+  return {
+    getId: () => path,
+    getMediaFilePath: async () => path,
+    isOffline: async () => false,
+    ...fields,
+  };
 }
 
 function host(selected: any[] = [], tracks: any[] = []): any {
@@ -30,6 +35,7 @@ function host(selected: any[] = [], tracks: any[] = []): any {
     })),
   };
   const listeners = new Map<string, () => void>();
+  const capturing = new Set<string>();
   const ppro: any = {
     Project: { getActiveProject: async () => active },
     ProjectItem: { cast: (item: unknown) => item },
@@ -45,13 +51,16 @@ function host(selected: any[] = [], tracks: any[] = []): any {
       SequenceEvent: { SELECTION_CHANGED: "timeline", ACTIVATED: "activate", CLOSED: "closed" },
     },
     EventManager: {
-      addGlobalEventListener: (name: string, fn: () => void) => listeners.set(name, fn),
-      removeGlobalEventListener: (name: string, fn: () => void) => {
-        if (listeners.get(name) === fn) listeners.delete(name);
+      addGlobalEventListener: (name: string, fn: () => void, capture = false) => {
+        if (capture) capturing.add(name);
+        listeners.set(name, fn);
+      },
+      removeGlobalEventListener: (name: string, fn: () => void, capture = false) => {
+        if (listeners.get(name) === fn && capturing.has(name) === capture) listeners.delete(name);
       },
     },
   };
-  return { ppro, active, root, listeners };
+  return { ppro, active, root, listeners, capturing };
 }
 
 test("Project selection excludes bins, offline, merged, multicam and still images", async () => {
@@ -309,7 +318,10 @@ async function loadPanel(ppro: unknown, respond: (route: string) => any, ready =
     Error,
     console,
     setTimeout: (fn: () => unknown, ms: number) => {
-      timers.set(ms, fn);
+      timers.set(ms, () => {
+        timers.delete(ms);
+        return fn();
+      });
       return ms;
     },
     clearTimeout: (ms: number) => timers.delete(ms),
@@ -423,8 +435,165 @@ test("a missing Premiere API leaves the pairing form visible with an error", asy
   expect(requests).toHaveLength(0);
 });
 
+async function nextPoll(timers: Map<number, () => unknown>) {
+  timers.get(1500)!();
+  await flush();
+  await timers.get(70)?.();
+}
+
+for (const source of ["Project", "Timeline"]) {
+  test(`audio selected in the ${source} shows actions even without a selection event`, async () => {
+    const selected: any[] = [];
+    const tracks: any[] = [];
+    const { ppro } = host(selected, tracks);
+    const { controls, timers, hooks } = await panel(ppro, () => ({ request: null }));
+    await flush();
+    await timers.get(70)!();
+    expect(controls.connection.textContent).toBe("Connected");
+    expect(controls.actions.style.display).toBe("none");
+
+    const voice = clip("/Edit/voice.wav");
+    if (source === "Project") selected.push(voice);
+    else tracks.push({ getProjectItem: async () => voice });
+    await nextPoll(timers);
+    expect(controls.selection.textContent).toBe("voice.wav");
+    expect(controls.actions.style.display).toBe("flex");
+    expect(controls.transcribe.style.display).toBe("flex");
+    expect(controls.transcribe.disabled).toBe(false);
+    expect(controls["vocal-separator"].style.display).toBe("flex");
+    expect(controls["vocal-separator"].disabled).toBe(false);
+    expect(controls["hdr-to-sdr"].style.display).toBe("none");
+    selected.length = tracks.length = 0;
+    await nextPoll(timers);
+    expect(controls.actions.style.display).toBe("none");
+    hooks.hide();
+    expect(timers.size).toBe(0);
+  });
+}
+
+test("a missed selection change wins over stale media in the other panel", async () => {
+  const selected = [clip("/Edit/old.wav")];
+  const tracks: any[] = [];
+  const { ppro, listeners } = host(selected, tracks);
+  const { controls, timers, hooks } = await panel(ppro, () => ({ request: null }));
+  await flush();
+  await timers.get(70)!();
+  expect(controls.selection.textContent).toBe("old.wav");
+
+  const path = mock(async () => "/Edit/new.wav");
+  tracks.push({ getProjectItem: async () => clip("/Edit/new.wav", { getMediaFilePath: path }) });
+  await nextPoll(timers);
+  expect(controls.selection.textContent).toBe("new.wav");
+  await nextPoll(timers);
+  expect(controls.selection.textContent).toBe("new.wav");
+  expect(path).toHaveBeenCalledTimes(1);
+
+  tracks.length = 0;
+  listeners.get("timeline")!();
+  await timers.get(70)!();
+  await nextPoll(timers);
+  expect(controls.actions.style.display).toBe("none");
+  selected[0] = clip("/Edit/another.wav");
+  await nextPoll(timers);
+  expect(controls.selection.textContent).toBe("another.wav");
+  hooks.hide();
+});
+
+test("a missed switch to the timeline before Send never queues stale Project audio", async () => {
+  const tracks: any[] = [];
+  const { ppro } = host([clip("/Edit/old.wav")], tracks);
+  const { controls, timers, requests, hooks } = await panel(ppro, () => ({ request: null }));
+  await flush();
+  await timers.get(70)!();
+  tracks.push({ getProjectItem: async () => clip("/Edit/new.wav") });
+  controls.transcribe.click();
+  await flush();
+  expect(requests).toHaveLength(1);
+  expect(controls.message.textContent).toContain("selection changed");
+  await timers.get(70)?.();
+  expect(controls.selection.textContent).toBe("new.wav");
+  hooks.hide();
+});
+
+test("a late clear event from the other panel cannot hide newly selected audio", async () => {
+  const tracks: any[] = [];
+  const { ppro, listeners } = host([], tracks);
+  const { controls, timers, hooks } = await panel(ppro, () => ({ request: null }));
+  await flush();
+  await timers.get(70)!();
+  tracks.push({ getProjectItem: async () => clip("/Edit/voice.wav") });
+  listeners.get("timeline")!();
+  listeners.get("project")!();
+  await timers.get(70)!();
+  await nextPoll(timers);
+  expect(controls.selection.textContent).toBe("voice.wav");
+  // Premiere can also deliver the clear after the timeline has already rendered.
+  listeners.get("project")!();
+  await timers.get(70)!();
+  await nextPoll(timers);
+  expect(controls.selection.textContent).toBe("voice.wav");
+  hooks.hide();
+});
+
+test("rapid timeline events keep the last selection even while polling", async () => {
+  const tracks: any[] = [];
+  const { ppro, listeners } = host([clip("/Edit/old.wav")], tracks);
+  const { controls, timers, hooks } = await panel(ppro, () => ({ request: null }));
+  await flush();
+  await timers.get(70)!();
+  tracks.push({ getProjectItem: async () => clip("/Edit/new.wav") });
+  listeners.get("timeline")!();
+  listeners.get("timeline")!();
+  await nextPoll(timers);
+  expect(controls.selection.textContent).toBe("new.wav");
+  await nextPoll(timers);
+  expect(controls.selection.textContent).toBe("new.wav");
+  hooks.hide();
+});
+
+test("the first timeline event takes precedence over a pre-existing Project highlight", async () => {
+  const { ppro, listeners } = host(
+    [clip("/Edit/old.wav")],
+    [{ getProjectItem: async () => clip("/Edit/voice.wav") }],
+  );
+  const { controls, timers, hooks } = await panel(ppro, () => ({ request: null }));
+  await flush();
+  listeners.get("timeline")!();
+  await timers.get(70)!();
+  await nextPoll(timers);
+  expect(controls.selection.textContent).toBe("voice.wav");
+  hooks.hide();
+});
+
+test("timeline audio can be sent with unavailable selection listeners and no Project view", async () => {
+  const tracks: any[] = [];
+  const { ppro } = host([], tracks);
+  ppro.EventManager.addGlobalEventListener = () => {
+    throw new Error("Unavailable");
+  };
+  ppro.ProjectUtils.getSelection = async () => {
+    throw new Error("No Project view");
+  };
+  const { controls, requests, timers, hooks } = await panel(ppro, () => ({
+    request: null,
+    count: 1,
+  }));
+  await flush();
+  await timers.get(70)!();
+  tracks.push({ getProjectItem: async () => clip("/Edit/voice.wav") });
+  await nextPoll(timers);
+  expect(controls.selection.textContent).toBe("voice.wav");
+  controls.transcribe.click();
+  await flush();
+  expect(requests.at(-1).body.filePaths).toEqual(["/Edit/voice.wav"]);
+  hooks.hide();
+});
+
 test("pair, follow a timeline selection, send, and close without leaving listeners", async () => {
-  const { ppro, listeners } = host([], [{ getProjectItem: async () => clip("/Edit/voice.wav") }]);
+  const { ppro, listeners, capturing } = host(
+    [],
+    [{ getProjectItem: async () => clip("/Edit/voice.wav") }],
+  );
   const { controls, hooks, requests, secureStorage, timers } = await panel(ppro, (route) =>
     route === "poll" ? { request: null } : { ok: true, count: 1 },
   );
@@ -436,6 +605,8 @@ test("pair, follow a timeline selection, send, and close without leaving listene
     headers: { Authorization: "Bearer " + key, "Content-Type": "application/json" },
     body: { project, pluginVersion: manifest.version, supportsTimeline: true },
   });
+  expect(capturing.has("project")).toBe(true);
+  expect(capturing.has("timeline")).toBe(false);
   listeners.get("timeline")!();
   await timers.get(70)!();
   expect(controls.transcribe.style.display).toBe("flex");

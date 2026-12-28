@@ -1,5 +1,4 @@
 import type {
-  AudioClipTrackItem,
   ClipProjectItem,
   Constants,
   FolderItem,
@@ -8,7 +7,6 @@ import type {
   ProjectItem,
   Sequence,
   TickTime,
-  VideoClipTrackItem,
 } from "@adobe/premierepro";
 
 // Premiere supplies paths to source media. PostKit probes the actual streams on enqueue.
@@ -36,6 +34,7 @@ export interface Selection {
   source: SelectionSource;
   files: SelectionFile[];
   skipped: number;
+  itemIds: Partial<Record<SelectionSource, string>>;
 }
 
 export interface ImportRequest {
@@ -65,24 +64,79 @@ export async function activeProject(ppro: premierepro): Promise<Project | null> 
   }
 }
 
+type SelectedItems = (ProjectItem | null)[];
+
+async function projectItems(ppro: premierepro, project: Project): Promise<SelectedItems> {
+  const selection = await ppro.ProjectUtils.getSelection(project);
+  return selection ? await selection.getItems() : [];
+}
+
+async function timelineItems(project: Project): Promise<SelectedItems> {
+  const sequence = await project.getActiveSequence();
+  const selection = sequence && (await sequence.getSelection());
+  if (!selection) return [];
+  const items: SelectedItems = [];
+  for (const track of await selection.getTrackItems()) {
+    try {
+      items.push(await track.getProjectItem());
+    } catch {
+      items.push(null); // Transitions may have no backing project item.
+    }
+  }
+  return items;
+}
+
+function itemIds(items: SelectedItems): string {
+  return JSON.stringify(items.map((item) => item?.getId()));
+}
+
 export async function getSelection(
   ppro: premierepro,
   project: Project | null,
-  source?: SelectionSource,
+  trigger?: SelectionSource | "poll",
+  previous?: Selection | null,
 ): Promise<Selection | null> {
   if (!project) return null;
-  let items: (ProjectItem | AudioClipTrackItem | VideoClipTrackItem)[] = [];
-  if (source !== "Timeline") {
-    const selection = await ppro.ProjectUtils.getSelection(project);
-    if (selection) items = await selection.getItems();
-  }
-  // A project selection can persist while editing the timeline. Prefer the
-  // last panel where the selection changed, including when it's cleared.
-  const timeline = source === "Timeline" || (!source && !items.length);
-  if (timeline) {
-    const sequence = await project.getActiveSequence();
-    const selection = sequence && (await sequence.getSelection());
-    if (selection) items = await selection.getTrackItems();
+  const last = previous?.project.id === project.guid.toString() ? previous : null;
+  const ids = { ...last?.itemIds };
+  let source: SelectionSource;
+  let items: SelectedItems;
+  if (trigger === "Project" || trigger === "Timeline") {
+    // An event identifies its panel, including an explicit deselection. Leave
+    // the other panel's IDs intact so a missed event there is still detectable.
+    source = trigger;
+    items = source === "Project" ? await projectItems(ppro, project) : await timelineItems(project);
+    ids[source] = itemIds(items);
+    // A late clear from the inactive panel must not hide the current selection.
+    if (last && last.source !== source && !items.length) return { ...last, itemIds: ids };
+  } else {
+    // Premiere can keep both panels selected. Source IDs are stable across
+    // reads even when Premiere returns new object references.
+    const [bin, sequence] = await Promise.allSettled([
+      projectItems(ppro, project),
+      timelineItems(project),
+    ]);
+    if (bin.status === "fulfilled") ids.Project = itemIds(bin.value);
+    if (sequence.status === "fulfilled") ids.Timeline = itemIds(sequence.value);
+    if (
+      trigger === "poll" &&
+      last &&
+      ids.Project === last.itemIds.Project &&
+      ids.Timeline === last.itemIds.Timeline
+    )
+      return last;
+
+    // An event can beat the initial poll. Establish a baseline for the other
+    // panel before treating its existing highlight as a change.
+    const changed = (panel: SelectionSource) =>
+      !last || (last.itemIds[panel] !== undefined && ids[panel] !== last.itemIds[panel]);
+    source = last?.source ?? "Project";
+    if (changed("Project") && bin.status === "fulfilled" && bin.value.length) source = "Project";
+    else if (changed("Timeline") && sequence.status === "fulfilled" && sequence.value.length)
+      source = "Timeline";
+    const result = source === "Project" ? bin : sequence;
+    if (result.status === "rejected") throw result.reason;
+    items = result.value;
   }
 
   const files = new Map<string, SelectionFile>();
@@ -91,10 +145,7 @@ export async function getSelection(
     let path: string | undefined;
     let clip: ClipProjectItem | null = null;
     try {
-      const projectItem = timeline
-        ? await (item as AudioClipTrackItem | VideoClipTrackItem).getProjectItem()
-        : (item as ProjectItem);
-      clip = ppro.ClipProjectItem.cast(projectItem) as ClipProjectItem | null;
+      clip = item && ppro.ClipProjectItem.cast(item);
       if (
         clip &&
         !(await clip.isOffline()) &&
@@ -122,7 +173,8 @@ export async function getSelection(
   }
   return {
     project: projectInfo(project),
-    source: timeline ? "Timeline" : "Project",
+    source,
+    itemIds: ids,
     files: Array.from(files.values()),
     skipped,
   };
@@ -140,35 +192,30 @@ export function watchSelection(
   refresh: (source?: SelectionSource) => void,
 ): () => void {
   const { ProjectEvent, SequenceEvent } = ppro.Constants;
-  const handlers: [(Constants.ProjectEvent | Constants.SequenceEvent) | undefined, () => void][] = [
-    [ProjectEvent?.PROJECT_ITEM_SELECTION_CHANGED, () => refresh("Project")],
-    [SequenceEvent?.SELECTION_CHANGED, () => refresh("Timeline")],
-    [ProjectEvent?.ACTIVATED, () => refresh()],
-    [ProjectEvent?.CLOSED, () => refresh()],
-    [SequenceEvent?.ACTIVATED, () => refresh()],
-    [SequenceEvent?.CLOSED, () => refresh()],
+  const handlers: [
+    Constants.ProjectEvent | Constants.SequenceEvent | undefined,
+    () => void,
+    boolean,
+  ][] = [
+    [ProjectEvent?.PROJECT_ITEM_SELECTION_CHANGED, () => refresh("Project"), true],
+    [SequenceEvent?.SELECTION_CHANGED, () => refresh("Timeline"), false],
+    [ProjectEvent?.ACTIVATED, () => refresh(), true],
+    [ProjectEvent?.CLOSED, () => refresh(), false],
+    [SequenceEvent?.ACTIVATED, () => refresh(), false],
+    [SequenceEvent?.CLOSED, () => refresh(), false],
   ];
-  const registered: [Constants.ProjectEvent | Constants.SequenceEvent, () => void][] = [];
-  for (const [name, handler] of handlers) {
+  const remove: (() => void)[] = [];
+  for (const [name, handler, capture] of handlers) {
     if (name == null) continue;
     try {
-      ppro.EventManager.addGlobalEventListener(name, handler, true);
-      registered.push([name, handler]);
+      ppro.EventManager.addGlobalEventListener(name, handler, capture);
+      remove.push(() => ppro.EventManager.removeGlobalEventListener(name, handler, capture));
     } catch {
-      // Older hosts may not expose every event; the timer below covers selection changes.
+      // The panel also checks for missed selection changes on each bridge poll.
     }
   }
-  // Older hosts may expose only one of the selection events.
-  const timer = handlers
-    .slice(0, 2)
-    .every(([name, handler]) => registered.some(([n, h]) => n === name && h === handler))
-    ? null
-    : setInterval(() => refresh(), 1500);
   return () => {
-    if (timer !== null) clearInterval(timer);
-    for (const [name, handler] of registered) {
-      ppro.EventManager.removeGlobalEventListener(name, handler);
-    }
+    for (const unsubscribe of remove) unsubscribe();
   };
 }
 

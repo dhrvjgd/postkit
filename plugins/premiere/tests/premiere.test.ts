@@ -80,6 +80,23 @@ test("Project selection excludes bins, offline, merged, multicam and still image
   expect(active.getActiveSequence).not.toHaveBeenCalled();
 });
 
+test("one unreadable channel count or non-local path cannot block other source clips", async () => {
+  const { ppro, active } = host([
+    clip("/Edit/voice.wav"),
+    clip("/Edit/picture.mov", {
+      getAudioChannelCount: async () => {
+        throw new Error("No channel metadata");
+      },
+    }),
+    clip("https://example.org/remote.wav"),
+    clip("\\\\server\\share\\network.mov"),
+  ]);
+  const selection = await premiere.getSelection(ppro, active, "Project");
+  expect(selection!.skipped).toBe(2);
+  expect(premiere.pathsForTool(selection, "transcribe")).toEqual(["/Edit/voice.wav"]);
+  expect(premiere.pathsForTool(selection, "hdr-to-sdr")).toEqual(["/Edit/picture.mov"]);
+});
+
 test("linked timeline items resolve to one whole source, clearing the selection hides it", async () => {
   const track = { getProjectItem: async () => clip("C:\\Media\\Scene.MOV") };
   const tracks = [track, track];
@@ -241,8 +258,20 @@ async function loadPanel(ppro: unknown, respond: (route: string) => any, ready =
   const html = readFileSync(import.meta.dir + "/../index.html", "utf8");
   const controls: Record<string, any> = {};
   for (const [, id] of html.matchAll(/ id="([^"]+)"/g)) {
+    let text = "";
     controls[id] = {
       style: {},
+      children: [],
+      get textContent() {
+        return text;
+      },
+      set textContent(value: string) {
+        text = value;
+        if (value === "") this.children.length = 0;
+      },
+      appendChild(child: any) {
+        this.children.push(child);
+      },
       addEventListener(this: Record<string, unknown>, name: string, fn: unknown) {
         this[name] = fn;
       },
@@ -305,12 +334,19 @@ async function loadPanel(ppro: unknown, respond: (route: string) => any, ready =
       },
     },
   };
-  const timers = new Map<number, () => unknown>();
+  let nextTimerId = 1;
+  const timers = new Map<number, { ms: number; run: () => unknown }>();
   const modules: Record<string, unknown> = { uxp, premierepro: ppro };
   const events = new EventTarget();
   runInNewContext(code, {
     require: (name: string) => modules[name],
     document: {
+      createElement: () => ({
+        setAttribute: mock(),
+        addEventListener(this: Record<string, unknown>, name: string, fn: unknown) {
+          this[name] = fn;
+        },
+      }),
       getElementById: (id: string) => (ready ? controls[id] : null),
       addEventListener: events.addEventListener.bind(events),
     },
@@ -318,13 +354,11 @@ async function loadPanel(ppro: unknown, respond: (route: string) => any, ready =
     Error,
     console,
     setTimeout: (fn: () => unknown, ms: number) => {
-      timers.set(ms, () => {
-        timers.delete(ms);
-        return fn();
-      });
-      return ms;
+      const id = nextTimerId++;
+      timers.set(id, { ms, run: () => fn() });
+      return id;
     },
-    clearTimeout: (ms: number) => timers.delete(ms),
+    clearTimeout: (id: number) => timers.delete(id),
   });
   const finishLoading = () => {
     ready = true;
@@ -341,6 +375,18 @@ async function panel(ppro: unknown, respond: (route: string) => any) {
   controls.connect.click();
   return loaded;
 }
+
+type FakeTimers = Map<number, { ms: number; run: () => unknown }>;
+
+const runTimer = (timers: FakeTimers, ms: number) => {
+  for (const [id, entry] of timers) {
+    if (entry.ms === ms) {
+      timers.delete(id);
+      return entry.run();
+    }
+  }
+  return undefined;
+};
 
 const flush = () => new Promise((resolve) => setImmediate(resolve));
 
@@ -364,7 +410,7 @@ test("an older desktop rejecting localhost prompts an update without losing the 
     expect(controls.message.textContent).toMatch(/update the PostKit desktop app/i);
     expect(secureStorage.removeItem).not.toHaveBeenCalled();
     updated = true;
-    timers.get(1500)!();
+    runTimer(timers, 1500);
     await flush();
     expect(controls.connection.textContent).toBe("Connected");
     expect(controls.message.textContent).toBe("");
@@ -435,10 +481,10 @@ test("a missing Premiere API leaves the pairing form visible with an error", asy
   expect(requests).toHaveLength(0);
 });
 
-async function nextPoll(timers: Map<number, () => unknown>) {
-  timers.get(1500)!();
+async function nextPoll(timers: FakeTimers) {
+  runTimer(timers, 1500);
   await flush();
-  await timers.get(70)?.();
+  await runTimer(timers, 70);
 }
 
 for (const source of ["Project", "Timeline"]) {
@@ -448,7 +494,7 @@ for (const source of ["Project", "Timeline"]) {
     const { ppro } = host(selected, tracks);
     const { controls, timers, hooks } = await panel(ppro, () => ({ request: null }));
     await flush();
-    await timers.get(70)!();
+    await runTimer(timers, 70);
     expect(controls.connection.textContent).toBe("Connected");
     expect(controls.actions.style.display).toBe("none");
 
@@ -471,13 +517,39 @@ for (const source of ["Project", "Timeline"]) {
   });
 }
 
+test("Audio Cleanup is available only when the connected desktop supports it", async () => {
+  const { ppro } = host([clip("/Edit/voice.wav")]);
+  const legacy = ["transcribe", "vocal-separator", "hdr-to-sdr"];
+  let handoffTools: string[] | undefined;
+  const { controls, timers, requests, hooks } = await panel(ppro, (route) =>
+    route === "poll" ? { request: null, handoffTools } : { ok: true, count: 1 },
+  );
+  await flush();
+  await runTimer(timers, 70);
+  expect(controls["audio-cleanup"].style.display).toBe("none");
+  handoffTools = [...legacy, "audio-cleanup"];
+  await nextPoll(timers);
+  expect(controls["audio-cleanup"].style.display).toBe("flex");
+  controls["audio-cleanup"].click();
+  await flush();
+  expect(requests.at(-1).body).toEqual({
+    project,
+    tool: "audio-cleanup",
+    filePaths: ["/Edit/voice.wav"],
+  });
+  handoffTools = undefined;
+  await nextPoll(timers);
+  expect(controls["audio-cleanup"].style.display).toBe("none");
+  hooks.hide();
+});
+
 test("a missed selection change wins over stale media in the other panel", async () => {
   const selected = [clip("/Edit/old.wav")];
   const tracks: any[] = [];
   const { ppro, listeners } = host(selected, tracks);
   const { controls, timers, hooks } = await panel(ppro, () => ({ request: null }));
   await flush();
-  await timers.get(70)!();
+  await runTimer(timers, 70);
   expect(controls.selection.textContent).toBe("old.wav");
 
   const path = mock(async () => "/Edit/new.wav");
@@ -490,7 +562,7 @@ test("a missed selection change wins over stale media in the other panel", async
 
   tracks.length = 0;
   listeners.get("timeline")!();
-  await timers.get(70)!();
+  await runTimer(timers, 70);
   await nextPoll(timers);
   expect(controls.actions.style.display).toBe("none");
   selected[0] = clip("/Edit/another.wav");
@@ -504,13 +576,13 @@ test("a missed switch to the timeline before Send never queues stale Project aud
   const { ppro } = host([clip("/Edit/old.wav")], tracks);
   const { controls, timers, requests, hooks } = await panel(ppro, () => ({ request: null }));
   await flush();
-  await timers.get(70)!();
+  await runTimer(timers, 70);
   tracks.push({ getProjectItem: async () => clip("/Edit/new.wav") });
   controls.transcribe.click();
   await flush();
   expect(requests).toHaveLength(1);
   expect(controls.message.textContent).toContain("selection changed");
-  await timers.get(70)?.();
+  await runTimer(timers, 70);
   expect(controls.selection.textContent).toBe("new.wav");
   hooks.hide();
 });
@@ -520,16 +592,16 @@ test("a late clear event from the other panel cannot hide newly selected audio",
   const { ppro, listeners } = host([], tracks);
   const { controls, timers, hooks } = await panel(ppro, () => ({ request: null }));
   await flush();
-  await timers.get(70)!();
+  await runTimer(timers, 70);
   tracks.push({ getProjectItem: async () => clip("/Edit/voice.wav") });
   listeners.get("timeline")!();
   listeners.get("project")!();
-  await timers.get(70)!();
+  await runTimer(timers, 70);
   await nextPoll(timers);
   expect(controls.selection.textContent).toBe("voice.wav");
   // Premiere can also deliver the clear after the timeline has already rendered.
   listeners.get("project")!();
-  await timers.get(70)!();
+  await runTimer(timers, 70);
   await nextPoll(timers);
   expect(controls.selection.textContent).toBe("voice.wav");
   hooks.hide();
@@ -540,7 +612,7 @@ test("rapid timeline events keep the last selection even while polling", async (
   const { ppro, listeners } = host([clip("/Edit/old.wav")], tracks);
   const { controls, timers, hooks } = await panel(ppro, () => ({ request: null }));
   await flush();
-  await timers.get(70)!();
+  await runTimer(timers, 70);
   tracks.push({ getProjectItem: async () => clip("/Edit/new.wav") });
   listeners.get("timeline")!();
   listeners.get("timeline")!();
@@ -559,7 +631,7 @@ test("the first timeline event takes precedence over a pre-existing Project high
   const { controls, timers, hooks } = await panel(ppro, () => ({ request: null }));
   await flush();
   listeners.get("timeline")!();
-  await timers.get(70)!();
+  await runTimer(timers, 70);
   await nextPoll(timers);
   expect(controls.selection.textContent).toBe("voice.wav");
   hooks.hide();
@@ -579,7 +651,7 @@ test("timeline audio can be sent with unavailable selection listeners and no Pro
     count: 1,
   }));
   await flush();
-  await timers.get(70)!();
+  await runTimer(timers, 70);
   tracks.push({ getProjectItem: async () => clip("/Edit/voice.wav") });
   await nextPoll(timers);
   expect(controls.selection.textContent).toBe("voice.wav");
@@ -608,7 +680,7 @@ test("pair, follow a timeline selection, send, and close without leaving listene
   expect(capturing.has("project")).toBe(true);
   expect(capturing.has("timeline")).toBe(false);
   listeners.get("timeline")!();
-  await timers.get(70)!();
+  await runTimer(timers, 70);
   expect(controls.transcribe.style.display).toBe("flex");
   expect(controls["hdr-to-sdr"].style.display).toBe("none");
   controls["vocal-separator"].click();
@@ -646,4 +718,660 @@ test("a rejected key is forgotten and polling stops", async () => {
   expect(secureStorage.setItem).not.toHaveBeenCalled();
   expect(secureStorage.removeItem).toHaveBeenCalledTimes(1);
   expect(timers.size).toBe(0);
+});
+
+const exportRequest = {
+  ...request,
+  kind: "export" as const,
+  outputPath: "C:\\Temp\\postkit-workflow-ab1234\\timeline.wav",
+  presetPath: "C:\\Premiere\\Waveform Audio.epr",
+  sequenceId: "sequence-a",
+};
+
+function exportHost() {
+  const { ppro, active, listeners } = host();
+  const sequence = {
+    name: "My edit",
+    guid: exportRequest.sequenceId,
+    getAudioTrackCount: async () => 2,
+    getEndTime: async () => ({ seconds: 40 }),
+    getSelection: async () => null,
+  };
+  active.getActiveSequence = mock(async () => sequence);
+  const encoder = { exportSequence: mock(async () => true) };
+  ppro.EncoderManager = {
+    getManager: () => encoder,
+    getExportFileExtension: mock(async () => ".wav"),
+  };
+  ppro.Constants.ExportType = { IMMEDIATELY: 2 };
+  return { ppro, active, sequence, encoder, listeners };
+}
+
+test("the timeline panel launches saved workflows with no clip selection and renders the full sequence once", async () => {
+  const { ppro, sequence, encoder } = exportHost();
+  let launched = false;
+  const { controls, requests, timers, hooks } = await panel(ppro, (route) => {
+    if (route === "workflow") launched = true;
+    if (route === "poll")
+      return {
+        request: launched ? exportRequest : null,
+        workflows: { items: [{ id: "clean", name: "Clean audio" }], busy: launched, message: "" },
+      };
+    return { ok: true };
+  });
+  await flush();
+  expect(requests[0].body).toMatchObject({
+    supportsWorkflows: true,
+    sequence: { id: sequence.guid, name: sequence.name },
+  });
+  expect(controls.workflows.style.display).toBe("flex");
+  const button = controls.recipes.children[0];
+  expect(button.textContent).toBe("Start Clean audio");
+  await button.click();
+  expect(requests.at(-1).body).toEqual({
+    id: "clean",
+    sequenceId: sequence.guid,
+    projectId: project.id,
+  });
+  await nextPoll(timers);
+  expect(encoder.exportSequence).toHaveBeenCalledTimes(1);
+  expect(encoder.exportSequence).toHaveBeenCalledWith(
+    sequence,
+    2,
+    exportRequest.outputPath,
+    exportRequest.presetPath,
+    true,
+  );
+  expect(requests.at(-1).body).toEqual({ id: exportRequest.id });
+  hooks.hide();
+});
+
+test("rejects an unsafe export location, non-WAV preset, stale sequence and disconnected panel", async () => {
+  const { ppro, encoder, sequence } = exportHost();
+  for (const invalid of [
+    { outputPath: "C:\\clips\\timeline.wav" },
+    { outputPath: "/tmp/../postkit-workflow-abc/timeline.wav" },
+    { presetPath: "https://example.org/wav.epr" },
+    { projectId: "another" },
+    { sequenceId: "old" },
+  ]) {
+    await expect(
+      premiere.exportTimelineAudio(ppro, { ...exportRequest, ...invalid }, () => true),
+    ).rejects.toThrow();
+  }
+  await expect(premiere.exportTimelineAudio(ppro, exportRequest, () => false)).rejects.toThrow(
+    "changed",
+  );
+  ppro.EncoderManager.getExportFileExtension = async () => "mp4";
+  await expect(premiere.exportTimelineAudio(ppro, exportRequest, () => true)).rejects.toThrow(
+    "Waveform Audio",
+  );
+  ppro.EncoderManager.getExportFileExtension = async () => {
+    sequence.guid = "different";
+    return "wav";
+  };
+  await expect(premiere.exportTimelineAudio(ppro, exportRequest, () => true)).rejects.toThrow(
+    "changed",
+  );
+  expect(encoder.exportSequence).not.toHaveBeenCalled();
+});
+
+test("a rejected export reports failure to the desktop without trying to import anything", async () => {
+  const { ppro, encoder, active } = exportHost();
+  encoder.exportSequence.mockResolvedValue(false);
+  const { requests, hooks } = await panel(ppro, (route) =>
+    route === "poll" ? { request: exportRequest } : { ok: true },
+  );
+  await flush();
+  expect(requests.at(-1).body.error).toContain("failed the audio export");
+  expect(active.importFiles).not.toHaveBeenCalled();
+  hooks.hide();
+});
+
+function makeTrackItem(start: number, end: number, selected: boolean, disabled = false) {
+  let itemDisabled = disabled;
+  return {
+    getIsSelected: async () => selected,
+    isDisabled: async () => itemDisabled,
+    getStartTime: async () => ({ seconds: start }),
+    getEndTime: async () => ({ seconds: end }),
+    createSetDisabledAction: mock((value: boolean) => () => {
+      itemDisabled = value;
+    }),
+    get state() {
+      return itemDisabled;
+    },
+  };
+}
+
+function selectedExportHost(selectedFirst = true, selectedLast = true) {
+  const { ppro, active, encoder, listeners } = exportHost();
+  const a1Items = [
+    makeTrackItem(0, 4, selectedFirst),
+    makeTrackItem(5, 8, false),
+    makeTrackItem(10, 14, selectedLast),
+  ];
+  const a2Items = [makeTrackItem(0, 20, false)];
+  const cloneA1Items = [
+    makeTrackItem(0, 4, false),
+    makeTrackItem(5, 8, false),
+    makeTrackItem(10, 14, false),
+  ];
+  const cloneA2Items = [makeTrackItem(0, 20, false)];
+  const makeTrack = (items: ReturnType<typeof makeTrackItem>[], initiallyMuted = false) => {
+    let muted = initiallyMuted;
+    return {
+      isMuted: async () => muted,
+      setMute: mock(async (value: boolean) => {
+        muted = value;
+        return true;
+      }),
+      getTrackItems: () => items,
+      get muted() {
+        return muted;
+      },
+    };
+  };
+  const tracks = [makeTrack(a1Items), makeTrack(a2Items)];
+  const cloneTracks = [makeTrack(cloneA1Items), makeTrack(cloneA2Items)];
+  const range: { in?: number; out?: number } = {};
+  const rangeOrder: string[] = [];
+  let initialIn = 0;
+  let initialOut = 20;
+  let clone: {
+    name: string;
+    guid: string;
+    getAudioTrackCount: () => Promise<number>;
+    getAudioTrack: (index: number) => Promise<(typeof cloneTracks)[number]>;
+    getInPoint: () => Promise<{ seconds: number }>;
+    getOutPoint: () => Promise<{ seconds: number }>;
+    createSetInPointAction: (time: { seconds: number }) => () => void;
+    createSetOutPointAction: (time: { seconds: number }) => () => void;
+  } | null = null;
+  const sequence = {
+    name: "My edit",
+    guid: exportRequest.sequenceId,
+    getAudioTrackCount: async () => tracks.length,
+    getAudioTrack: async (index: number) => tracks[index],
+    getEndTime: async () => ({ seconds: 20 }),
+    getSelection: async () => null,
+    createCloneAction: () => () => {
+      clone = {
+        name: "My edit Copy",
+        guid: "sequence-clone",
+        getAudioTrackCount: async () => cloneTracks.length,
+        getAudioTrack: async (index: number) => cloneTracks[index],
+        getInPoint: async () => ({ seconds: initialIn }),
+        getOutPoint: async () => ({ seconds: initialOut }),
+        createSetInPointAction: (time: { seconds: number }) => () => {
+          rangeOrder.push("in");
+          range.in = time.seconds;
+        },
+        createSetOutPointAction: (time: { seconds: number }) => () => {
+          rangeOrder.push("out");
+          range.out = time.seconds;
+        },
+      };
+    },
+  };
+  active.getActiveSequence = mock(async () => sequence);
+  active.getSequences = mock(async () => (clone ? [sequence, clone] : [sequence]));
+  active.deleteSequence = mock(async () => {
+    clone = null;
+    return true;
+  });
+  active.setActiveSequence = mock(async () => true);
+  active.lockedAccess = (fn: () => void) => fn();
+  active.executeTransaction = (
+    fn: (compound: { addAction: (action: () => void) => boolean }) => void,
+  ) => {
+    const actions: (() => void)[] = [];
+    fn({
+      addAction: (action) => {
+        actions.push(action);
+        return true;
+      },
+    });
+    for (const action of actions) action();
+    return true;
+  };
+  ppro.Constants.TrackItemType = { CLIP: 1 };
+  return {
+    ppro,
+    active,
+    encoder,
+    listeners,
+    tracks,
+    cloneTracks,
+    cloneA1Items,
+    range,
+    rangeOrder,
+    setInitialRange: (inPoint: number, outPoint: number) => {
+      initialIn = inPoint;
+      initialOut = outPoint;
+    },
+    getClone: () => clone,
+    sequence,
+  };
+}
+
+test("reading a Premiere selection skips unrelated clips, video, muted tracks and disabled audio", async () => {
+  const { ppro, tracks, sequence } = selectedExportHost();
+  const scan = mock(() => []);
+  for (const track of tracks) {
+    Object.assign(track, { getMediaType: async () => "audio", getTrackItems: scan });
+  }
+  await tracks[1]!.setMute(true);
+  const selected = (kind: string, index: number, disabled = false) => ({
+    ...makeTrackItem(1, 3, true, disabled),
+    getMediaType: async () => kind,
+    getTrackIndex: async () => index,
+    getType: async () => ppro.Constants.TrackItemType.CLIP,
+  });
+  const items = [
+    selected("video", 0),
+    selected("audio", 0),
+    selected("audio", 1),
+    selected("audio", 0, true),
+  ];
+  Object.assign(sequence, { getSelection: async () => ({ getTrackItems: async () => items }) });
+  expect(await premiere.getSelectedAudioClips(ppro, sequence as any)).toMatchObject({
+    totalSelected: 3,
+    audible: [{ trackIndex: 0, start: { seconds: 1 }, end: { seconds: 3 } }],
+  });
+  items.length = 0;
+  expect(await premiere.getSelectedAudioClips(ppro, sequence as any)).toEqual({
+    totalSelected: 0,
+    audible: [],
+  });
+  expect(scan).not.toHaveBeenCalled();
+});
+
+test("selectionOnly workflow buttons require selected timeline audio clips", async () => {
+  const { ppro } = selectedExportHost(false, false);
+  const { controls, hooks } = await panel(ppro, (route) =>
+    route === "poll"
+      ? {
+          request: null,
+          workflows: {
+            items: [{ id: "sel", name: "Combine selected", selectionOnly: true }],
+            busy: false,
+            message: "",
+          },
+        }
+      : { ok: true },
+  );
+  await flush();
+  const button = controls.recipes.children[0];
+  expect(button.textContent).toBe("Start Combine selected");
+  expect(button.disabled).toBe(true);
+  expect(controls.sequence.textContent).toContain("Select audio clips");
+  hooks.hide();
+});
+
+test("selected-layer export isolates selected clips on a temporary clone, exports first-to-last range, and deletes the clone", async () => {
+  const { ppro, active, encoder, tracks, cloneTracks, cloneA1Items, range } = selectedExportHost();
+  await premiere.exportTimelineAudio(ppro, { ...exportRequest, scope: "selected" }, () => true);
+  expect(tracks[1].muted).toBe(false);
+  expect(cloneTracks[0].muted).toBe(false);
+  expect(cloneTracks[1].muted).toBe(true);
+  expect(cloneA1Items[0].state).toBe(false);
+  expect(cloneA1Items[1].state).toBe(true);
+  expect(cloneA1Items[2].state).toBe(false);
+  expect(range).toEqual({ in: 0, out: 14 });
+  expect(encoder.exportSequence).toHaveBeenCalledTimes(1);
+  expect(encoder.exportSequence).toHaveBeenCalledWith(
+    expect.objectContaining({ guid: "sequence-clone" }),
+    2,
+    exportRequest.outputPath,
+    exportRequest.presetPath,
+    false,
+  );
+  expect(active.deleteSequence).toHaveBeenCalledTimes(1);
+});
+
+test("selected-layer export cleans up the clone even when export fails and rejects empty selections", async () => {
+  const failing = selectedExportHost();
+  failing.encoder.exportSequence.mockRejectedValue(new Error("Export aborted"));
+  await expect(
+    premiere.exportTimelineAudio(failing.ppro, { ...exportRequest, scope: "selected" }, () => true),
+  ).rejects.toThrow("Export aborted");
+  expect(failing.active.deleteSequence).toHaveBeenCalledTimes(1);
+
+  const empty = selectedExportHost(false, false);
+  await expect(
+    premiere.exportTimelineAudio(empty.ppro, { ...exportRequest, scope: "selected" }, () => true),
+  ).rejects.toThrow("Select audio clips");
+  expect(empty.active.deleteSequence).not.toHaveBeenCalled();
+});
+
+test("selected-layer export stops if a selected clip is missing from the temporary sequence", async () => {
+  const { ppro, active, encoder, cloneA1Items } = selectedExportHost();
+  cloneA1Items.pop();
+  await expect(
+    premiere.exportTimelineAudio(ppro, { ...exportRequest, scope: "selected" }, () => true),
+  ).rejects.toThrow("changed");
+  expect(encoder.exportSequence).not.toHaveBeenCalled();
+  expect(active.deleteSequence).toHaveBeenCalledTimes(1);
+});
+
+test("selected-layer export keeps the sequence the editor switched to during export", async () => {
+  const { ppro, active, encoder } = selectedExportHost();
+  encoder.exportSequence.mockImplementation(async () => {
+    active.getActiveSequence = mock(async () => ({ guid: "other", name: "Other edit" }));
+    return true;
+  });
+  await premiere.exportTimelineAudio(ppro, { ...exportRequest, scope: "selected" }, () => true);
+  expect(active.setActiveSequence).not.toHaveBeenCalled();
+  expect(active.deleteSequence).toHaveBeenCalledTimes(1);
+});
+
+test("selected-layer export rejects addAction returning false and setMute returning false", async () => {
+  const rejectedClone = selectedExportHost();
+  rejectedClone.active.executeTransaction = (fn: (compound: any) => void) => {
+    fn({ addAction: () => false });
+    return true;
+  };
+  await expect(
+    premiere.exportTimelineAudio(
+      rejectedClone.ppro,
+      { ...exportRequest, scope: "selected" },
+      () => true,
+    ),
+  ).rejects.toThrow("cloning");
+
+  const rejectedMute = selectedExportHost();
+  rejectedMute.cloneTracks[1]!.setMute.mockResolvedValue(false);
+  await expect(
+    premiere.exportTimelineAudio(
+      rejectedMute.ppro,
+      { ...exportRequest, scope: "selected" },
+      () => true,
+    ),
+  ).rejects.toThrow("mute");
+  expect(rejectedMute.active.deleteSequence).toHaveBeenCalledTimes(1);
+});
+
+test("selected-layer export sets Out before In when old Out precedes minStart", async () => {
+  const { ppro, range, rangeOrder, setInitialRange } = selectedExportHost(false, true);
+  setInitialRange(0, 5);
+  await premiere.exportTimelineAudio(ppro, { ...exportRequest, scope: "selected" }, () => true);
+  expect(range).toEqual({ in: 10, out: 14 });
+  expect(rangeOrder).toEqual(["out", "in"]);
+});
+
+test("selected-layer export does not delete unknown sequences when multiple clones appear", async () => {
+  const { ppro, active, sequence } = selectedExportHost();
+  const unrelated = { guid: "unrelated-seq" };
+  const extra = { guid: "extra-seq" };
+  active.getSequences = mock(async () => [sequence]);
+  active.executeTransaction = (fn: (compound: any) => void) => {
+    fn({
+      addAction: () => {
+        active.getSequences = mock(async () => [sequence, unrelated, extra]);
+        return true;
+      },
+    });
+    return true;
+  };
+  await expect(
+    premiere.exportTimelineAudio(ppro, { ...exportRequest, scope: "selected" }, () => true),
+  ).rejects.toThrow("uniquely identify");
+  expect(active.deleteSequence).not.toHaveBeenCalled();
+});
+
+test("selected-layer export preserves the original error if setActiveSequence throws synchronously", async () => {
+  const { ppro, active, encoder, getClone } = selectedExportHost();
+  encoder.exportSequence.mockImplementation(async () => {
+    active.getActiveSequence = mock(async () => getClone());
+    throw new Error("Export exploded");
+  });
+  active.setActiveSequence = mock(() => {
+    throw new Error("Host restore threw");
+  });
+  await expect(
+    premiere.exportTimelineAudio(ppro, { ...exportRequest, scope: "selected" }, () => true),
+  ).rejects.toThrow("Export exploded");
+  expect(active.deleteSequence).not.toHaveBeenCalled();
+});
+
+test("exportTimelineAudio rejects invalid scope and importOutputs rejects parent traversals", async () => {
+  const { ppro } = exportHost();
+  await expect(
+    premiere.exportTimelineAudio(ppro, { ...exportRequest, scope: "all" as any }, () => true),
+  ).rejects.toThrow("scope");
+
+  const importHost = host();
+  for (const path of [
+    "/tmp/../Mix/voice.wav",
+    "C:\\Mix\\..\\voice.wav",
+    "C:\\Mix\\voice.wav:stream",
+  ]) {
+    await expect(
+      premiere.importOutputs(importHost.ppro, { ...request, filePaths: [path] }, () => true),
+    ).rejects.toThrow("unsupported");
+  }
+  await premiere.importOutputs(
+    importHost.ppro,
+    { ...request, filePaths: ["/tmp/take 10:30/voice.wav"] },
+    () => true,
+  );
+  expect(importHost.active.importFiles).toHaveBeenCalledTimes(1);
+});
+
+const selectionWorkflow = () => ({
+  request: null,
+  workflows: {
+    items: [{ id: "sel", name: "Combine selected", selectionOnly: true }],
+    busy: false,
+    message: "",
+  },
+});
+
+for (const change of ["sequence", "project"]) {
+  test(`a timeline event overtaking a poll after a ${change} switch cannot carry over the old count`, async () => {
+    const { ppro, active, sequence, tracks, listeners } = selectedExportHost(true, false);
+    const { controls, timers, hooks, requests } = await panel(ppro, selectionWorkflow);
+    await flush();
+    await runTimer(timers, 70);
+    expect(controls.sequence.textContent).toBe("My edit · 1 audio clip selected");
+    expect(controls.recipes.children[0].disabled).toBe(false);
+
+    // The polled selection read stalls. A newer timeline event finds no selected audio.
+    const pending = Promise.withResolvers<boolean>();
+    const selected = mock(() => Promise.resolve(false)).mockImplementationOnce(
+      () => pending.promise,
+    );
+    tracks[0]!.getTrackItems = () => [
+      Object.assign(makeTrackItem(0, 4, false), { getIsSelected: selected }),
+    ];
+    const next = {
+      ...sequence,
+      name: "Empty edit",
+      guid: change === "sequence" ? "other-sequence" : sequence.guid,
+    };
+    if (change === "project") active.guid = "other-project";
+    active.getActiveSequence = async () => next;
+    runTimer(timers, 1500);
+    await flush();
+    expect(selected).toHaveBeenCalledTimes(1);
+    expect(controls.sequence.textContent).toBe("Empty edit · Select audio clips");
+    expect(controls.recipes.children[0].disabled).toBe(true);
+    listeners.get("timeline")!();
+    await runTimer(timers, 70);
+    await flush();
+    expect(selected).toHaveBeenCalledTimes(2);
+    pending.resolve(true);
+    await flush();
+    expect(controls.sequence.textContent).toBe("Empty edit · Select audio clips");
+    expect(controls.recipes.children[0].disabled).toBe(true);
+
+    selected.mockResolvedValue(true);
+    await nextPoll(timers);
+    expect(controls.recipes.children[0].disabled).toBe(false);
+    await controls.recipes.children[0].click();
+    expect(requests.at(-1).body).toEqual({
+      id: "sel",
+      projectId: active.guid.toString(),
+      sequenceId: next.guid,
+    });
+    hooks.hide();
+  });
+}
+
+test("a sequence change during the Start selection check prevents workflow launch", async () => {
+  const { ppro, active, sequence, tracks } = selectedExportHost(true, false);
+  const { controls, requests, hooks } = await panel(ppro, selectionWorkflow);
+  await flush();
+  tracks[0]!.getTrackItems = () => {
+    active.getActiveSequence = async () => ({ ...sequence, guid: "other-sequence" });
+    return [makeTrackItem(0, 4, true)];
+  };
+  await controls.recipes.children[0].click();
+  expect(requests.some((request) => request.url.endsWith("/workflow"))).toBe(false);
+  expect(controls.message.textContent).toContain("timeline changed");
+  hooks.hide();
+});
+
+test("a stale count cannot overwrite a newer timeline selection or cross sequences", async () => {
+  const { ppro, active, sequence, tracks, listeners } = selectedExportHost(false, false);
+
+  let resolveFirst!: (selected: boolean) => void;
+  let resolveSecond!: (selected: boolean) => void;
+  let calls = 0;
+  tracks[0]!.getTrackItems = () => [
+    Object.assign(makeTrackItem(0, 4, false), {
+      getIsSelected: () => {
+        calls++;
+        if (calls === 1) return Promise.resolve(false); // initial poll
+        if (calls === 2)
+          return new Promise<boolean>((resolve) => {
+            resolveFirst = resolve;
+          });
+        if (calls === 3)
+          return new Promise<boolean>((resolve) => {
+            resolveSecond = resolve;
+          });
+        return Promise.resolve(false);
+      },
+    }),
+  ];
+  const { controls, timers, hooks } = await panel(ppro, selectionWorkflow);
+  await flush();
+  expect(controls.sequence.textContent).toContain("Select audio clips");
+
+  listeners.get("timeline")!();
+  await runTimer(timers, 70);
+  await flush();
+  listeners.get("timeline")!();
+  await runTimer(timers, 70);
+  await flush();
+  resolveSecond(true);
+  await flush();
+  expect(controls.sequence.textContent).toContain("1 audio clip selected");
+
+  resolveFirst(false);
+  await flush();
+  expect(controls.sequence.textContent).toContain("1 audio clip selected");
+
+  // Switching sequence before count resolves discards the result.
+  active.getActiveSequence = mock(async () => ({ ...sequence, guid: "other-seq" }));
+  listeners.get("timeline")!();
+  await runTimer(timers, 70);
+  await flush();
+  expect(controls.sequence.textContent).toContain("1 audio clip selected");
+  hooks.hide();
+});
+
+test("workflow buttons disable on disconnect and during send, and mixed list shows combined label", async () => {
+  const { ppro } = selectedExportHost(true, false);
+  let online = true;
+  const { controls, timers, hooks } = await panel(ppro, (route) => {
+    if (!online) return null;
+    if (route === "poll") {
+      return {
+        request: null,
+        workflows: {
+          items: [
+            { id: "full", name: "Clean full mix" },
+            { id: "sel", name: "Combine selected", selectionOnly: true },
+          ],
+          busy: false,
+          message: "",
+        },
+      };
+    }
+    return { ok: true };
+  });
+  await flush();
+  expect(controls.sequence.textContent).toBe("My edit · Full mix or selected clips");
+  expect(controls.recipes.children[0].disabled).toBe(false);
+  expect(controls.recipes.children[1].disabled).toBe(false);
+
+  online = false;
+  await nextPoll(timers);
+  expect(controls.connection.textContent).toBe("Reconnecting…");
+  expect(controls.recipes.children[0].disabled).toBe(true);
+  expect(controls.recipes.children[1].disabled).toBe(true);
+  hooks.hide();
+});
+
+test("workflow buttons disable while send is in flight", async () => {
+  const tracks: any[] = [{ getProjectItem: async () => clip("/Edit/voice.wav") }];
+  const { ppro, active } = host([clip("/Edit/voice.wav")], tracks);
+  ppro.EncoderManager = { getManager: () => ({ exportSequence: mock(async () => true) }) };
+  ppro.Constants.TrackItemType = { CLIP: 1 };
+  const seq = {
+    name: "My edit",
+    guid: exportRequest.sequenceId,
+    getAudioTrackCount: async () => 1,
+    getAudioTrack: async () => ({
+      isMuted: async () => false,
+      getTrackItems: async () => [],
+    }),
+    getEndTime: async () => ({ seconds: 20 }),
+    getSelection: async () => ({ getTrackItems: async () => tracks }),
+  };
+  active.getActiveSequence = mock(async () => seq);
+  const { controls, timers, hooks } = await panel(ppro, (route) =>
+    route === "poll"
+      ? {
+          request: null,
+          workflows: { items: [{ id: "full", name: "Clean" }], busy: false, message: "" },
+        }
+      : { ok: true, count: 1 },
+  );
+  await flush();
+  await runTimer(timers, 70);
+  expect(controls.recipes.children[0].disabled).toBe(false);
+
+  let releaseSend!: () => void;
+  ppro.ProjectUtils.getSelection = () =>
+    new Promise((resolve) => {
+      releaseSend = () => resolve({ getItems: async () => [clip("/Edit/voice.wav")] });
+    });
+  controls.transcribe.click();
+  expect(controls.recipes.children[0].disabled).toBe(true);
+  await flush();
+  releaseSend();
+  await flush();
+  expect(controls.recipes.children[0].disabled).toBe(false);
+  hooks.hide();
+});
+
+test("non-401 HTTP error on /v1/result does not flip connection to Reconnecting", async () => {
+  const { ppro } = host();
+  let polled = false;
+  const { controls, hooks } = await panel(ppro, (route) => {
+    if (route === "poll") {
+      if (polled) return { request: null };
+      polled = true;
+      return { request };
+    }
+    return { status: 500, error: "Server busy." };
+  });
+  await flush();
+  expect(controls.connection.textContent).toBe("Connected");
+  expect(controls.message.textContent).toBe("Server busy.");
+  hooks.hide();
 });

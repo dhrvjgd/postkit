@@ -41,11 +41,11 @@ const sending = new SvelteSet<string>();
 
 function resultKey(output: PremiereOutput) {
   if ("outputPath" in output) return output.outputPath;
-  if ("outputPaths" in output) return Object.values(output.outputPaths)[0] ?? "";
+  if ("outputPaths" in output) return Object.values(output.outputPaths).find(Boolean) ?? "";
   return (
     output.vocalsPath ??
     output.instrumentalPath ??
-    Object.values(output.stemPaths ?? {})[0] ??
+    Object.values(output.stemPaths ?? {}).find(Boolean) ??
     output.remuxedVideoPath ??
     ""
   );

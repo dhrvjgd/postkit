@@ -1,10 +1,10 @@
-import { createHash } from "node:crypto";
+import { randomUUID } from "node:crypto";
+import { accessSync, constants } from "node:fs";
 import {
   chmod,
   cp,
   mkdir,
   mkdtemp,
-  open,
   readdir,
   readFile,
   rename,
@@ -22,13 +22,20 @@ import {
   FUSEALIGN_FILE_NAME,
   FUSEALIGN_ID,
   FUSEALIGN_LABEL,
-  FUSEALIGN_REPO_URL,
   FUSEALIGN_SIZE_BYTES,
   FUSEALIGN_URL,
   groupWordsIntoShortSegments,
   makeTimingsGapless,
 } from "./align.js";
+import {
+  createDownloadAbortError,
+  downloadToFile,
+  extractRuntimeArchive,
+  isDownloadAbortError,
+} from "./download.js";
 import { ConversionError, type ToolchainError } from "./errors.js";
+import { prepareFuseAlignSource } from "./fusealign-source.js";
+import { publishOutput } from "./output.js";
 import { probeMedia } from "./probe.js";
 import {
   readStreamToString,
@@ -37,6 +44,7 @@ import {
   spawnProcess,
   which,
 } from "./process.js";
+import { DOWNLOAD_CANCELLED_MESSAGE } from "./rpc.js";
 import { ToolchainService } from "./toolchain.js";
 import type {
   AlignerModelInfo,
@@ -250,7 +258,7 @@ export interface WhisperModelSpec {
 export const WHISPER_MODELS: readonly WhisperModelSpec[] = [
   {
     id: "large-v3-turbo-q5_0",
-    label: "Whisper Large v3 Turbo q5_0 (Recommended)",
+    label: "Whisper Large v3 Turbo q5_0",
     description:
       "Much faster than Large v3 with nearly the same accuracy across 100 languages. Transcription only.",
     languages: "multilingual",
@@ -304,7 +312,7 @@ export function resolveAlignerDir(): string {
   return join(resolveWhisperDir(), "aligner");
 }
 
-function resolveAlignerRuntimeDir(): string {
+export function resolveAlignerRuntimeDir(): string {
   return join(resolveAlignerDir(), "runtime");
 }
 
@@ -328,7 +336,7 @@ async function isRunnableFuseAlign(filePath: string): Promise<boolean> {
   try {
     const info = await stat(filePath);
     if (!info.isFile()) return false;
-    const code = await runProcessExitCode(filePath, ["--help"]);
+    const code = await runProcessExitCode(filePath, ["--help"], { timeoutMs: 3000 });
     return code === 0;
   } catch {
     return false;
@@ -377,7 +385,7 @@ async function getAlignerInfo(): Promise<AlignerModelInfo> {
   };
 }
 
-function resolveWhisperRuntimeDir(): string {
+export function resolveWhisperRuntimeDir(): string {
   return join(resolveWhisperDir(), "runtime");
 }
 
@@ -402,7 +410,7 @@ async function isRunnableWhisper(filePath: string): Promise<boolean> {
   try {
     const info = await stat(filePath);
     if (!info.isFile()) return false;
-    const code = await runProcessExitCode(filePath, ["--help"]);
+    const code = await runProcessExitCode(filePath, ["--help"], { timeoutMs: 3000 });
     return code === 0;
   } catch {
     return false;
@@ -480,34 +488,82 @@ export function resolveDefaultWhisperThreads(cpuCount = cpus().length): number {
   return Math.max(1, Math.min(8, cpuCount > 1 ? cpuCount - 1 : 1));
 }
 
-let hostVulkanCache: boolean | null = null;
+const HOST_VULKAN_CACHE_TTL_MS = 60_000;
+let hostVulkanCache: { value: boolean; expiresAt: number } | null = null;
+
+function hasHardwareVulkanDevice(summary: string): boolean {
+  const sections = summary.split(/^GPU\d+:/m).slice(1);
+  if (sections.length === 0) return false;
+  for (const section of sections) {
+    const typeMatch = /deviceType\s*=\s*(\S+)/i.exec(section);
+    const nameMatch = /deviceName\s*=\s*(.+)/i.exec(section);
+    const deviceType = (typeMatch?.[1] ?? "").toUpperCase();
+    const deviceName = (nameMatch?.[1] ?? "").trim();
+    if (deviceType === "PHYSICAL_DEVICE_TYPE_CPU") continue;
+    if (/llvmpipe|lavapipe|swiftshader|software/i.test(deviceName)) continue;
+    if (deviceType || deviceName) return true;
+  }
+  return false;
+}
 
 /**
  * Checks whether the current host appears to have a usable Vulkan GPU/runtime
- * (never downloads or probes CUDA). Result is cached per process.
+ * (never downloads or probes CUDA). Result is cached briefly and transient failures are not cached.
  */
-async function detectHostVulkanGpu(): Promise<boolean> {
-  if (hostVulkanCache !== null) return hostVulkanCache;
+export async function detectHostVulkanGpu(): Promise<boolean> {
+  if (hostVulkanCache && Date.now() < hostVulkanCache.expiresAt) {
+    return hostVulkanCache.value;
+  }
 
   let supported = false;
+  let shouldCache = true;
   try {
     if (process.platform === "linux") {
       const renderNodes = await readdir("/dev/dri").catch(() => [] as string[]);
-      const hasRenderNode = renderNodes.some((name) => name.startsWith("renderD"));
-      if (hasRenderNode) {
-        const hasLibVulkan =
-          (await fileExistsWithSize("/usr/lib/libvulkan.so.1", 1)) ||
-          (await fileExistsWithSize("/usr/lib/x86_64-linux-gnu/libvulkan.so.1", 1)) ||
-          (await fileExistsWithSize("/usr/lib64/libvulkan.so.1", 1)) ||
-          Boolean(which("vulkaninfo"));
-        if (hasLibVulkan) {
-          supported = true;
-        } else {
-          const ldconfig = await runProcess("ldconfig", ["-p"], {
+      const hasAccessibleRenderNode = renderNodes.some((name) => {
+        if (!name.startsWith("renderD")) return false;
+        try {
+          accessSync(join("/dev/dri", name), constants.R_OK | constants.W_OK);
+          return true;
+        } catch {
+          return false;
+        }
+      });
+      if (hasAccessibleRenderNode) {
+        const vulkanInfoPath = which("vulkaninfo");
+        if (vulkanInfoPath) {
+          const summary = await runProcess(vulkanInfoPath, ["--summary"], {
             captureStdout: true,
-            captureStderr: false,
-          }).catch(() => ({ exitCode: 1, stdout: "", stderr: "" }));
-          supported = ldconfig.exitCode === 0 && ldconfig.stdout.includes("libvulkan.so.1");
+            captureStderr: true,
+            timeoutMs: 3000,
+          }).catch(() => null);
+          if (summary?.exitCode === 0) {
+            supported = hasHardwareVulkanDevice(`${summary.stdout}\n${summary.stderr}`);
+          } else {
+            shouldCache = false;
+            supported = false;
+          }
+        } else {
+          const hasLibVulkan =
+            (await fileExistsWithSize("/usr/lib/libvulkan.so.1", 1)) ||
+            (await fileExistsWithSize("/usr/lib/x86_64-linux-gnu/libvulkan.so.1", 1)) ||
+            (await fileExistsWithSize("/usr/lib64/libvulkan.so.1", 1)) ||
+            (await fileExistsWithSize("/usr/lib/aarch64-linux-gnu/libvulkan.so.1", 1));
+          if (hasLibVulkan) {
+            supported = true;
+          } else {
+            const ldconfig = await runProcess("ldconfig", ["-p"], {
+              captureStdout: true,
+              captureStderr: false,
+              timeoutMs: 3000,
+            }).catch(() => null);
+            if (ldconfig?.exitCode === 0) {
+              supported = ldconfig.stdout.includes("libvulkan.so.1");
+            } else {
+              shouldCache = false;
+              supported = false;
+            }
+          }
         }
       }
     } else if (process.platform === "win32") {
@@ -522,21 +578,47 @@ async function detectHostVulkanGpu(): Promise<boolean> {
             "-Command",
             "(Get-CimInstance Win32_VideoController | Select-Object -ExpandProperty Name)",
           ],
-          { captureStdout: true, captureStderr: false },
-        ).catch(() => ({ exitCode: 1, stdout: "", stderr: "" }));
-        const gpus = ps.stdout
-          .split(/\r?\n/)
-          .map((line) => line.trim())
-          .filter((line) => line && !/microsoft basic display/i.test(line));
-        supported = ps.exitCode === 0 ? gpus.length > 0 : true;
+          { captureStdout: true, captureStderr: false, timeoutMs: 4000 },
+        ).catch(() => null);
+        if (ps?.exitCode === 0) {
+          const gpus = ps.stdout
+            .split(/\r?\n/)
+            .map((line) => line.trim())
+            .filter((line) => line && !/microsoft basic display/i.test(line));
+          supported = gpus.length > 0;
+        } else {
+          shouldCache = false;
+          supported = false;
+        }
       }
     }
   } catch {
+    shouldCache = false;
     supported = false;
   }
 
-  hostVulkanCache = supported;
+  if (shouldCache) {
+    hostVulkanCache = { value: supported, expiresAt: Date.now() + HOST_VULKAN_CACHE_TTL_MS };
+  }
   return supported;
+}
+
+export async function detectMetalBackend(
+  binaryPath: string,
+  lowerFiles: ReadonlySet<string>,
+): Promise<boolean> {
+  if ([...lowerFiles].some((f) => f.startsWith("libggml-metal."))) return true;
+  if (process.platform === "darwin") {
+    const otool = await runProcess("otool", ["-L", binaryPath], {
+      captureStdout: true,
+      captureStderr: false,
+      timeoutMs: 3000,
+    }).catch(() => null);
+    if (otool?.exitCode === 0) {
+      return /Metal\.framework|libggml-metal/i.test(otool.stdout);
+    }
+  }
+  return false;
 }
 
 async function detectWhisperBackends(binaryPath: string | null): Promise<{
@@ -568,9 +650,7 @@ async function detectWhisperBackends(binaryPath: string | null): Promise<{
     lower.has("ggml-vulkan.dll") ||
     [...lower].some((f) => f.startsWith("libggml-vulkan.so") || f.startsWith("libggml-vulkan."));
   const hasVulkan = hasVulkanLib && (await detectHostVulkanGpu());
-  const hasMetal =
-    (process.platform === "darwin" && process.arch === "arm64") ||
-    [...lower].some((f) => f.startsWith("libggml-metal."));
+  const hasMetal = await detectMetalBackend(binaryPath, lower);
 
   return { hasCuda, hasVulkan, hasMetal };
 }
@@ -621,14 +701,6 @@ function buildTranscribeDeviceOptions(
     devices,
     defaultDevice: "auto",
   };
-}
-
-export function resolveDtwPreset(modelId: WhisperModelId): string {
-  switch (modelId) {
-    case "large-v3-turbo-q5_0":
-    case "hindi2hinglish-apex-q8_0":
-      return "large.v3.turbo";
-  }
 }
 
 export function buildWhisperCliArgs(params: {
@@ -724,111 +796,6 @@ export const getTranscribeStatus = (): Effect.Effect<TranscribeStatus> =>
     };
   });
 
-async function downloadToFile(
-  url: string,
-  destPath: string,
-  label: string,
-  expectedSize: number,
-  onProgress?: (progress: InstallProgress) => void,
-): Promise<void> {
-  const headers: Record<string, string> = { "User-Agent": "postkit-whisper-installer" };
-  const ghToken = process.env["GITHUB_TOKEN"]?.trim();
-  if (ghToken && url.includes("github.com")) {
-    headers["Authorization"] = `Bearer ${ghToken}`;
-  }
-
-  const response = await fetch(url, { headers, redirect: "follow" });
-  if (!response.ok || !response.body) {
-    throw new Error(`Download failed (${response.status} ${response.statusText}) for ${label}`);
-  }
-
-  const totalBytes = Number(response.headers.get("content-length")) || expectedSize || 0;
-  const hasher = createHash("sha256");
-  await mkdir(dirname(destPath), { recursive: true });
-  const tempPath = `${destPath}.part-${Date.now()}`;
-  const handle = await open(tempPath, "w");
-  const reader = response.body.getReader();
-
-  let received = 0;
-  let lastPercent = -1;
-
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (!value) continue;
-      hasher.update(value);
-      let offset = 0;
-      while (offset < value.byteLength) {
-        const { bytesWritten } = await handle.write(value, offset, value.byteLength - offset);
-        offset += bytesWritten;
-      }
-      received += value.byteLength;
-      if (totalBytes > 0) {
-        const percent = Math.min(99, Math.round((received / totalBytes) * 100));
-        if (percent !== lastPercent) {
-          lastPercent = percent;
-          onProgress?.({
-            stage: "downloading",
-            message: `Downloading ${label} (${percent}%)`,
-            percent,
-          });
-        }
-      }
-    }
-    await handle.close();
-  } catch (err) {
-    await handle.close().catch(() => {});
-    await rm(tempPath, { force: true }).catch(() => {});
-    throw err;
-  }
-
-  onProgress?.({ stage: "verifying", message: `Verifying ${label}...` });
-  if (expectedSize > 0 && received !== expectedSize) {
-    await rm(tempPath, { force: true }).catch(() => {});
-    throw new Error(`Size mismatch for ${label}: expected ${expectedSize} bytes, got ${received}`);
-  }
-  hasher.digest("hex");
-  await rename(tempPath, destPath);
-}
-
-async function extractWhisperArchive(archivePath: string, destDir: string): Promise<void> {
-  if (process.platform === "win32" && archivePath.endsWith(".zip")) {
-    const systemTar = join(process.env["SystemRoot"] || "C:\\Windows", "System32", "tar.exe");
-    const tarResult = await runProcess(systemTar, ["-xf", archivePath, "-C", destDir]).catch(
-      () => ({ exitCode: 1, stdout: "", stderr: "" }),
-    );
-    if (tarResult.exitCode === 0) return;
-
-    const psScript = [
-      "$ErrorActionPreference = 'Stop'",
-      "Add-Type -AssemblyName System.IO.Compression.FileSystem",
-      `[System.IO.Compression.ZipFile]::ExtractToDirectory('${archivePath.replace(/'/g, "''")}', '${destDir.replace(/'/g, "''")}')`,
-    ].join("; ");
-    const encoded = Buffer.from(psScript, "utf16le").toString("base64");
-    const psResult = await runProcess("powershell", [
-      "-NoProfile",
-      "-NonInteractive",
-      "-EncodedCommand",
-      encoded,
-    ]);
-    if (psResult.exitCode !== 0) {
-      throw new Error(psResult.stderr.trim() || `Failed extracting ${basename(archivePath)}`);
-    }
-    return;
-  }
-
-  const result = await runProcess(
-    archivePath.endsWith(".tar.gz") ? "tar" : "unzip",
-    archivePath.endsWith(".tar.gz")
-      ? ["-xzf", archivePath, "-C", destDir]
-      : ["-q", "-o", archivePath, "-d", destDir],
-  );
-  if (result.exitCode !== 0) {
-    throw new Error(result.stderr.trim() || `Failed extracting ${basename(archivePath)}`);
-  }
-}
-
 /**
  * Downloads and extracts the prebuilt `whisper.cpp` runtime (preserving shared libraries).
  * Detects Vulkan GPU support and downloads the CI-built Vulkan archive when available,
@@ -836,8 +803,10 @@ async function extractWhisperArchive(archivePath: string, destDir: string): Prom
  */
 export const ensureWhisperBinary = (
   onProgress?: (progress: InstallProgress) => void,
+  signal?: AbortSignal,
 ): Effect.Effect<TranscribeStatus, ConversionError> =>
   Effect.gen(function* () {
+    if (signal?.aborted) return yield* new ConversionError({ message: DOWNLOAD_CANCELLED_MESSAGE });
     const existing = yield* Effect.promise(() => resolveWhisperBinary());
     if (existing) {
       return yield* getTranscribeStatus();
@@ -854,6 +823,7 @@ export const ensureWhisperBinary = (
     }
 
     const installSpec = async (spec: WhisperArchiveSpec) => {
+      if (signal?.aborted) throw createDownloadAbortError();
       const tempDir = await mkdtemp(join(tmpdir(), "postkit-whisper-"));
       const archivePath = join(tempDir, spec.archiveName);
       const extractDir = join(tempDir, "extracted");
@@ -866,9 +836,12 @@ export const ensureWhisperBinary = (
           spec.archiveName,
           spec.expectedSize,
           onProgress,
+          signal,
         );
+        if (signal?.aborted) throw createDownloadAbortError();
         onProgress?.({ stage: "extracting", message: "Extracting whisper.cpp runtime..." });
-        await extractWhisperArchive(archivePath, extractDir);
+        await extractRuntimeArchive(archivePath, extractDir, signal);
+        if (signal?.aborted) throw createDownloadAbortError();
 
         const found = await findFileRecursive(extractDir, whisperBinaryName());
         if (!found) {
@@ -877,7 +850,7 @@ export const ensureWhisperBinary = (
         const sourceDir = dirname(found);
         const runtimeParent = dirname(runtimeDir);
         await mkdir(runtimeParent, { recursive: true });
-        const stagingDir = join(runtimeParent, `.runtime.staging-${Date.now()}`);
+        const stagingDir = join(runtimeParent, `.runtime.staging-${randomUUID()}`);
         try {
           await cp(sourceDir, stagingDir, { recursive: true, verbatimSymlinks: true });
           const stagedBin = join(stagingDir, whisperBinaryName());
@@ -889,6 +862,7 @@ export const ensureWhisperBinary = (
               `Downloaded ${whisperBinaryName()} failed to run (--help check failed)`,
             );
           }
+          if (signal?.aborted) throw createDownloadAbortError();
           await rm(runtimeDir, { recursive: true, force: true });
           await rename(stagingDir, runtimeDir);
         } catch (err) {
@@ -904,12 +878,15 @@ export const ensureWhisperBinary = (
 
     yield* Effect.tryPromise({
       try: async () => {
+        if (signal?.aborted) throw createDownloadAbortError();
         const useVulkan = Boolean(vulkanSpec) && (await detectHostVulkanGpu());
+        if (signal?.aborted) throw createDownloadAbortError();
         if (useVulkan && vulkanSpec) {
           try {
             await installSpec(vulkanSpec);
             return;
           } catch (err) {
+            if (signal?.aborted || isDownloadAbortError(err)) throw createDownloadAbortError();
             if (!cpuSpec) throw err;
             onProgress?.({
               stage: "downloading",
@@ -925,7 +902,12 @@ export const ensureWhisperBinary = (
       },
       catch: (cause) =>
         new ConversionError({
-          message: cause instanceof Error ? cause.message : "Failed setting up whisper.cpp",
+          message:
+            signal?.aborted || isDownloadAbortError(cause)
+              ? DOWNLOAD_CANCELLED_MESSAGE
+              : cause instanceof Error
+                ? cause.message
+                : "Failed setting up whisper.cpp",
           cause,
         }),
     });
@@ -939,11 +921,22 @@ export const ensureWhisperBinary = (
 export const downloadWhisperModel = (
   modelId: WhisperModelId,
   onProgress?: (progress: InstallProgress) => void,
+  signal?: AbortSignal,
 ): Effect.Effect<TranscribeStatus, ConversionError> =>
   Effect.gen(function* () {
+    if (signal?.aborted) return yield* new ConversionError({ message: DOWNLOAD_CANCELLED_MESSAGE });
     const spec = WHISPER_MODELS.find((m) => m.id === modelId);
     if (!spec) {
       return yield* new ConversionError({ message: `Unknown Whisper model: ${modelId}` });
+    }
+
+    const existingBin = yield* Effect.promise(() => resolveWhisperBinary());
+    if (!existingBin) {
+      yield* ensureWhisperBinary(onProgress, signal);
+    }
+
+    if (signal?.aborted) {
+      return yield* new ConversionError({ message: DOWNLOAD_CANCELLED_MESSAGE });
     }
 
     const destPath = join(resolveWhisperModelsDir(), spec.fileName);
@@ -956,13 +949,17 @@ export const downloadWhisperModel = (
 
     yield* Effect.tryPromise({
       try: async () => {
-        await downloadToFile(spec.url, destPath, spec.fileName, spec.sizeBytes, onProgress);
+        await downloadToFile(spec.url, destPath, spec.fileName, spec.sizeBytes, onProgress, signal);
         onProgress?.({ stage: "ready", message: `${spec.label} downloaded`, percent: 100 });
       },
       catch: (cause) =>
         new ConversionError({
           message:
-            cause instanceof Error ? cause.message : `Failed downloading model ${spec.label}`,
+            signal?.aborted || isDownloadAbortError(cause)
+              ? DOWNLOAD_CANCELLED_MESSAGE
+              : cause instanceof Error
+                ? cause.message
+                : `Failed downloading model ${spec.label}`,
           cause,
         }),
     });
@@ -1029,8 +1026,10 @@ export const uninstallWhisperBinary = (): Effect.Effect<TranscribeStatus, Conver
  */
 export const ensureFuseAlignBinary = (
   onProgress?: (progress: InstallProgress) => void,
+  signal?: AbortSignal,
 ): Effect.Effect<TranscribeStatus, ConversionError> =>
   Effect.gen(function* () {
+    if (signal?.aborted) return yield* new ConversionError({ message: DOWNLOAD_CANCELLED_MESSAGE });
     const existing = yield* Effect.promise(() => resolveFuseAlignBinary());
     if (existing) {
       return yield* getTranscribeStatus();
@@ -1044,6 +1043,7 @@ export const ensureFuseAlignBinary = (
 
     yield* Effect.tryPromise({
       try: async () => {
+        if (signal?.aborted) throw createDownloadAbortError();
         const tempDir = await mkdtemp(join(tmpdir(), "postkit-fusealign-"));
         const repoDir = join(tempDir, "repo");
         const buildDir = join(tempDir, "build");
@@ -1053,35 +1053,26 @@ export const ensureFuseAlignBinary = (
             message: "Fetching FuseAlign v2 source...",
             percent: 15,
           });
-          const cloneRes = await runProcess("git", [
-            "clone",
-            "--depth",
-            "1",
-            "--recurse-submodules",
-            "--shallow-submodules",
-            FUSEALIGN_REPO_URL,
-            repoDir,
-          ]);
-          if (cloneRes.exitCode !== 0) {
-            throw new Error(
-              cloneRes.stderr.trim().split(/\r?\n/).slice(-4).join("\n") ||
-                "Failed cloning fusealign-multilingual repository",
-            );
-          }
+          await prepareFuseAlignSource(repoDir, signal);
 
           onProgress?.({
             stage: "extracting",
             message: "Configuring FuseAlign v2 build...",
             percent: 35,
           });
-          const configRes = await runProcess("cmake", [
-            "-B",
-            buildDir,
-            "-S",
-            join(repoDir, "ggml"),
-            "-DCMAKE_BUILD_TYPE=Release",
-            "-DBUILD_SHARED_LIBS=OFF",
-          ]);
+          const configRes = await runProcess(
+            "cmake",
+            [
+              "-B",
+              buildDir,
+              "-S",
+              join(repoDir, "ggml"),
+              "-DCMAKE_BUILD_TYPE=Release",
+              "-DBUILD_SHARED_LIBS=OFF",
+            ],
+            { signal },
+          );
+          if (signal?.aborted) throw createDownloadAbortError();
           if (configRes.exitCode !== 0) {
             throw new Error(
               configRes.stderr.trim().split(/\r?\n/).slice(-4).join("\n") ||
@@ -1095,14 +1086,12 @@ export const ensureFuseAlignBinary = (
             percent: 60,
           });
           const jobs = String(Math.max(1, Math.min(8, cpus().length)));
-          const buildRes = await runProcess("cmake", [
-            "--build",
-            buildDir,
-            "--target",
-            "fusealign-cli",
-            "-j",
-            jobs,
-          ]);
+          const buildRes = await runProcess(
+            "cmake",
+            ["--build", buildDir, "--config", "Release", "--target", "fusealign-cli", "-j", jobs],
+            { signal },
+          );
+          if (signal?.aborted) throw createDownloadAbortError();
           if (buildRes.exitCode !== 0) {
             throw new Error(
               buildRes.stderr.trim().split(/\r?\n/).slice(-4).join("\n") ||
@@ -1123,7 +1112,7 @@ export const ensureFuseAlignBinary = (
           const runtimeDir = resolveAlignerRuntimeDir();
           const runtimeParent = dirname(runtimeDir);
           await mkdir(runtimeParent, { recursive: true });
-          const stagingDir = join(runtimeParent, `.runtime.staging-${Date.now()}`);
+          const stagingDir = join(runtimeParent, `.runtime.staging-${randomUUID()}`);
           try {
             await mkdir(stagingDir, { recursive: true });
             const stagedBin = join(stagingDir, fuseAlignBinaryName());
@@ -1134,6 +1123,7 @@ export const ensureFuseAlignBinary = (
             if (!(await isRunnableFuseAlign(stagedBin))) {
               throw new Error(`Built ${fuseAlignBinaryName()} failed verification`);
             }
+            if (signal?.aborted) throw createDownloadAbortError();
             await rm(runtimeDir, { recursive: true, force: true });
             await rename(stagingDir, runtimeDir);
           } catch (err) {
@@ -1148,7 +1138,12 @@ export const ensureFuseAlignBinary = (
       },
       catch: (cause) =>
         new ConversionError({
-          message: cause instanceof Error ? cause.message : "Failed building FuseAlign v2 CLI",
+          message:
+            signal?.aborted || isDownloadAbortError(cause)
+              ? DOWNLOAD_CANCELLED_MESSAGE
+              : cause instanceof Error
+                ? cause.message
+                : "Failed building FuseAlign v2 CLI",
           cause,
         }),
     });
@@ -1161,8 +1156,12 @@ export const ensureFuseAlignBinary = (
  */
 export const downloadAlignerModel = (
   onProgress?: (progress: InstallProgress) => void,
+  signal?: AbortSignal,
 ): Effect.Effect<TranscribeStatus, ConversionError> =>
   Effect.gen(function* () {
+    if (signal?.aborted) {
+      return yield* new ConversionError({ message: DOWNLOAD_CANCELLED_MESSAGE });
+    }
     const alignerDir = resolveAlignerDir();
     const destPath = join(alignerDir, FUSEALIGN_FILE_NAME);
     const exists = yield* Effect.promise(() =>
@@ -1180,6 +1179,7 @@ export const downloadAlignerModel = (
           FUSEALIGN_FILE_NAME,
           FUSEALIGN_SIZE_BYTES,
           onProgress,
+          signal,
         );
         await rm(join(alignerDir, "mms-300m-1130-forced-aligner-int8.onnx"), {
           force: true,
@@ -1188,7 +1188,12 @@ export const downloadAlignerModel = (
       },
       catch: (cause) =>
         new ConversionError({
-          message: cause instanceof Error ? cause.message : `Failed downloading ${FUSEALIGN_LABEL}`,
+          message:
+            signal?.aborted || isDownloadAbortError(cause)
+              ? DOWNLOAD_CANCELLED_MESSAGE
+              : cause instanceof Error
+                ? cause.message
+                : `Failed downloading ${FUSEALIGN_LABEL}`,
           cause,
         }),
     });
@@ -1290,6 +1295,87 @@ export function formatTxt(segments: readonly TranscriptSegment[]): string {
     .concat(segments.length > 0 ? "\n" : "");
 }
 
+export const HINGLISH_NASAL_SPELLING_MAP: Readonly<Record<string, string>> = {
+  hain: "hai",
+  nahin: "nahi",
+  theen: "thi",
+  mein: "me",
+  humein: "hame",
+  hamein: "hame",
+  tumhein: "tumhe",
+  unhein: "unhe",
+  inhein: "inhe",
+  jinhein: "jinhe",
+  kinhein: "kinhe",
+  kyon: "kyu",
+  kyun: "kyu",
+  kyonki: "kyuki",
+  kyunki: "kyuki",
+  karein: "kare",
+  rahein: "rahe",
+  kahein: "kahe",
+  bahein: "bahe",
+  dein: "de",
+  lein: "le",
+  jaayein: "jaye",
+  jayein: "jaye",
+  aayein: "aye",
+  ayein: "aye",
+  laayein: "laye",
+  layein: "laye",
+  paayein: "paye",
+  payein: "paye",
+  bataayein: "bataye",
+  batayein: "bataye",
+  banaayein: "banaye",
+  banayein: "banaye",
+  dikhaayein: "dikhaye",
+  dikhayein: "dikhaye",
+  samjhaayein: "samjhaye",
+  samjhayein: "samjhaye",
+  dekhein: "dekhe",
+  sunein: "sune",
+  samjhein: "samjhe",
+  likhein: "likhe",
+  padhein: "padhe",
+  bolein: "bole",
+  chalein: "chale",
+  milein: "mile",
+  rakhein: "rakhe",
+  sochein: "soche",
+  jaanein: "jane",
+  maanein: "mane",
+  poochein: "puche",
+  poochhein: "puche",
+  kholein: "khole",
+  chhodein: "chhode",
+  bhejein: "bheje",
+  rokein: "roke",
+  seekhein: "seekhe",
+  sikhein: "sikhe",
+  khelein: "khele",
+  jeetein: "jeete",
+  haarein: "hare",
+};
+
+const NASAL_SPELLING_LOOKUP = new Map<string, string>(Object.entries(HINGLISH_NASAL_SPELLING_MAP));
+
+function matchWordCase(source: string, replacement: string): string {
+  if (source === source.toUpperCase()) return replacement.toUpperCase();
+  if (source[0] === source[0]?.toUpperCase()) {
+    return replacement[0]!.toUpperCase() + replacement.slice(1);
+  }
+  return replacement;
+}
+
+/** Replaces formal nasal Hinglish spellings using `HINGLISH_NASAL_SPELLING_MAP`, preserving case. */
+export function normalizeHinglishNasalSpellings(text: string): string {
+  return text.replace(/\b([A-Za-z]+)\b/g, (word) => {
+    const replacement = NASAL_SPELLING_LOOKUP.get(word.toLowerCase());
+    return replacement ? matchWordCase(word, replacement) : word;
+  });
+}
+
 const TRANSCRIPT_EXTENSIONS = new Set([".srt", ".vtt", ".txt", ".json"]);
 
 export function isTranscriptFilePath(filePath: string): boolean {
@@ -1319,7 +1405,19 @@ function parseCueTranscript(raw: string): TranscriptSegment[] {
       .map((l) => l.trim())
       .filter(Boolean);
     if (lines.length === 0) continue;
-    if (lines[0] === "WEBVTT" || lines[0]?.startsWith("NOTE ")) continue;
+    const header = lines[0] ?? "";
+    if (
+      header === "WEBVTT" ||
+      header.startsWith("WEBVTT ") ||
+      header.startsWith("WEBVTT\t") ||
+      header === "NOTE" ||
+      header.startsWith("NOTE ") ||
+      header.startsWith("NOTE\t") ||
+      header === "STYLE" ||
+      header === "REGION"
+    ) {
+      continue;
+    }
 
     const timingIdx = lines.findIndex((l) => l.includes("-->"));
     if (timingIdx < 0) continue;
@@ -1550,13 +1648,13 @@ export function parseWhisperJsonOutput(rawJson: string): {
     if (meta.hasDtw) {
       if (next && next.startMs > w.startMs) {
         const naturalEnd = Math.max(w.startMs + 250, meta.lastDtwMs + 200);
-        words[i] = { ...w, endMs: Math.max(w.startMs + 40, Math.min(next.startMs, naturalEnd)) };
+        words[i] = { ...w, endMs: Math.min(next.startMs, Math.max(w.startMs + 40, naturalEnd)) };
       } else {
         const lastEnd = meta.lastDtwMs > w.startMs ? meta.lastDtwMs : w.endMs;
         words[i] = { ...w, endMs: Math.max(w.startMs + 40, lastEnd) };
       }
     } else if (next && next.startMs > w.startMs && w.endMs > next.startMs) {
-      words[i] = { ...w, endMs: Math.max(w.startMs + 40, next.startMs) };
+      words[i] = { ...w, endMs: next.startMs };
     } else if (w.endMs <= w.startMs) {
       const fallbackEnd = next && next.startMs > w.startMs ? next.startMs : w.startMs + 120;
       words[i] = { ...w, endMs: fallbackEnd };
@@ -1589,6 +1687,9 @@ function killChild(proc: { exitCode: () => number | null; kill: (sig?: NodeJS.Si
 export const transcribeMedia = (
   options: TranscribeOptions,
   onProgress?: (progress: TranscribeProgress) => void,
+  source: { inputPath: string } | { inputPaths: readonly string[] } | { sequenceName: string } = {
+    inputPath: options.inputPath,
+  },
 ): Effect.Effect<TranscribeResult, ConversionError | ToolchainError, ToolchainService> =>
   Effect.scoped(
     Effect.gen(function* () {
@@ -1616,6 +1717,22 @@ export const transcribeMedia = (
         return yield* new ConversionError({
           message: `Whisper model "${modelSpec.label}" is not downloaded yet.`,
         });
+      }
+
+      const precheckedAligner = options.tightWordSync
+        ? yield* Effect.promise(() => getAlignerInfo())
+        : null;
+      if (precheckedAligner) {
+        if (!precheckedAligner.binaryReady || !precheckedAligner.binaryPath) {
+          return yield* new ConversionError({
+            message: `${FUSEALIGN_LABEL} CLI is not installed yet. Install it to use Precise sync.`,
+          });
+        }
+        if (!precheckedAligner.installed) {
+          return yield* new ConversionError({
+            message: `${FUSEALIGN_LABEL} model is not downloaded yet. Download it to use Precise sync.`,
+          });
+        }
       }
 
       const media = yield* probeMedia(options.inputPath).pipe(
@@ -1741,7 +1858,7 @@ export const transcribeMedia = (
               Effect.try({
                 try: () =>
                   spawnProcess(bin.binaryPath, whisperArgs, {
-                    stdout: "pipe",
+                    stdout: "ignore",
                     stderr: "pipe",
                   }),
                 catch: (cause) =>
@@ -1758,6 +1875,24 @@ export const transcribeMedia = (
 
             let wasInterrupted = false;
             const stderrLines: string[] = [];
+            const handleStderrLine = (line: string) => {
+              const trimmed = line.trim();
+              if (trimmed) {
+                stderrLines.push(trimmed);
+                if (stderrLines.length > 40) stderrLines.shift();
+              }
+              const match = /progress\s*=\s*(\d{1,3})%/i.exec(line);
+              if (match?.[1]) {
+                const rawPct = Math.min(100, Math.max(0, Number(match[1])));
+                const span = options.tightWordSync ? 75 : 83;
+                const mapped = Math.round((12 + rawPct * (span / 100)) * 10) / 10;
+                onProgress?.({
+                  stage: "transcribing",
+                  percent: mapped,
+                  message: `Transcribing (${rawPct}%)...`,
+                });
+              }
+            };
 
             const watchProgress = async (stream: NodeJS.ReadableStream | null) => {
               if (!stream) return;
@@ -1768,23 +1903,16 @@ export const transcribeMedia = (
                 const lines = buffer.split(/[\r\n]+/);
                 buffer = lines.pop() ?? "";
                 for (const line of lines) {
-                  if (line.trim()) stderrLines.push(line.trim());
-                  const match = /progress\s*=\s*(\d{1,3})%/i.exec(line);
-                  if (match?.[1]) {
-                    const rawPct = Math.min(100, Math.max(0, Number(match[1])));
-                    const span = options.tightWordSync ? 75 : 83;
-                    const mapped = Math.round((12 + rawPct * (span / 100)) * 10) / 10;
-                    onProgress?.({
-                      stage: "transcribing",
-                      percent: mapped,
-                      message: `Transcribing (${rawPct}%)...`,
-                    });
-                  }
+                  handleStderrLine(line);
                 }
+              }
+              buffer += decoder.decode();
+              if (buffer.trim()) {
+                handleStderrLine(buffer);
               }
             };
 
-            const [, , exitCode] = yield* Effect.tryPromise({
+            const [, exitCode] = yield* Effect.tryPromise({
               try: (signal) => {
                 const onAbort = () => {
                   wasInterrupted = true;
@@ -1793,13 +1921,11 @@ export const transcribeMedia = (
                 if (signal.aborted) onAbort();
                 else signal.addEventListener("abort", onAbort, { once: true });
 
-                return Promise.all([
-                  watchProgress(whisperProc.stderr),
-                  readStreamToString(whisperProc.stdout),
-                  whisperProc.exited,
-                ]).finally(() => {
-                  signal.removeEventListener("abort", onAbort);
-                });
+                return Promise.all([watchProgress(whisperProc.stderr), whisperProc.exited]).finally(
+                  () => {
+                    signal.removeEventListener("abort", onAbort);
+                  },
+                );
               },
               catch: (cause) =>
                 new ConversionError({ message: "Error running whisper-cli", cause }),
@@ -1816,7 +1942,6 @@ export const transcribeMedia = (
 
       if (attempt.exitCode !== 0 && requestedDevice === "auto" && useGpu) {
         executionProvider = "cpu";
-        useGpu = false;
         deviceWarning = "GPU acceleration failed; fell back to CPU.";
         attempt = yield* runWhisperAttempt(false, executionProvider);
         if (attempt.wasInterrupted) {
@@ -1851,19 +1976,8 @@ export const transcribeMedia = (
       // Stage 2.5: Optional FuseAlign v2 forced alignment for frame-accurate word timestamps.
       let finalWords = parsed.words;
       let usedAlignment = false;
-      if (options.tightWordSync && parsed.words.length > 0) {
-        const aligner = yield* Effect.promise(() => getAlignerInfo());
-        if (!aligner.binaryReady || !aligner.binaryPath) {
-          return yield* new ConversionError({
-            message: `${FUSEALIGN_LABEL} CLI is not installed yet. Install it to use Precise sync.`,
-          });
-        }
-        if (!aligner.installed) {
-          return yield* new ConversionError({
-            message: `${FUSEALIGN_LABEL} model is not downloaded yet. Download it to use Precise sync.`,
-          });
-        }
-        const binaryPath = aligner.binaryPath;
+      if (precheckedAligner && parsed.words.length > 0) {
+        const binaryPath = precheckedAligner.binaryPath!;
         onProgress?.({
           stage: "aligning",
           percent: 88,
@@ -1873,7 +1987,7 @@ export const transcribeMedia = (
           try: (signal) =>
             alignWordsWithFuseAlign({
               binaryPath,
-              modelPath: aligner.filePath,
+              modelPath: precheckedAligner.filePath,
               wavPath: tempWavPath,
               tempDir,
               words: parsed.words,
@@ -1898,17 +2012,31 @@ export const transcribeMedia = (
       // Stage 3: Write requested output formats atomically.
       onProgress?.({ stage: "writing", percent: 97, message: "Saving transcript files..." });
 
+      const shouldNormalizeHinglish = modelSpec.languages === "hinglish";
+      const normalizedWords = shouldNormalizeHinglish
+        ? finalWords.map((w) => ({ ...w, word: normalizeHinglishNasalSpellings(w.word) }))
+        : finalWords;
+      const normalizedParsedSegments = shouldNormalizeHinglish
+        ? parsed.segments.map((seg) => ({
+            ...seg,
+            text: normalizeHinglishNasalSpellings(seg.text),
+          }))
+        : parsed.segments;
+      const normalizedText = shouldNormalizeHinglish
+        ? normalizeHinglishNasalSpellings(parsed.text)
+        : parsed.text;
+
       const rawExportSegments: TranscriptSegment[] =
-        captionMode === "word" && finalWords.length > 0
-          ? finalWords.map((w) => ({ startMs: w.startMs, endMs: w.endMs, text: w.word }))
-          : captionMode === "short" && usedAlignment && finalWords.length > 0
-            ? groupWordsIntoShortSegments(finalWords, 24)
-            : parsed.segments;
+        captionMode === "word" && normalizedWords.length > 0
+          ? normalizedWords.map((w) => ({ startMs: w.startMs, endMs: w.endMs, text: w.word }))
+          : captionMode === "short" && usedAlignment && normalizedWords.length > 0
+            ? groupWordsIntoShortSegments(normalizedWords, 24)
+            : normalizedParsedSegments;
 
       const exportSegments = options.gapless
         ? makeTimingsGapless(rawExportSegments)
         : rawExportSegments;
-      const exportWords = options.gapless ? makeTimingsGapless(finalWords) : finalWords;
+      const exportWords = options.gapless ? makeTimingsGapless(normalizedWords) : normalizedWords;
 
       yield* Effect.tryPromise({
         try: () => mkdir(options.outputDir, { recursive: true }),
@@ -1933,14 +2061,14 @@ export const transcribeMedia = (
             : fmt === "vtt"
               ? formatVtt(exportSegments)
               : fmt === "txt"
-                ? formatTxt(parsed.segments)
+                ? formatTxt(normalizedParsedSegments)
                 : `${JSON.stringify(
                     {
-                      inputPath: options.inputPath,
+                      ...source,
                       modelId: options.modelId,
                       language: resolvedLanguage,
                       captionMode,
-                      text: parsed.text,
+                      text: normalizedText,
                       segments: exportSegments,
                       words: exportWords,
                     },
@@ -1948,16 +2076,18 @@ export const transcribeMedia = (
                     2,
                   )}\n`;
 
-        yield* Effect.tryPromise({
-          try: async () => {
-            const tmpFile = `${outPath}.postkit-tmp-${Date.now()}`;
-            await writeFile(tmpFile, content, "utf8");
-            await rename(tmpFile, outPath);
+        outputPaths[fmt] = yield* Effect.tryPromise({
+          try: async (signal) => {
+            const tmpFile = `${outPath}.postkit-tmp-${randomUUID()}`;
+            try {
+              await writeFile(tmpFile, content, "utf8");
+              return await publishOutput(tmpFile, outPath, signal);
+            } finally {
+              await rm(tmpFile, { force: true }).catch(() => {});
+            }
           },
           catch: (cause) => new ConversionError({ message: `Failed writing ${outPath}`, cause }),
         });
-
-        outputPaths[fmt] = outPath;
       }
 
       return {
@@ -1966,7 +2096,7 @@ export const transcribeMedia = (
         segments: exportSegments,
         words: exportWords,
         captionMode,
-        text: parsed.text,
+        text: normalizedText,
         language: resolvedLanguage,
         durationMs: Date.now() - startedAt,
         modelId: options.modelId,

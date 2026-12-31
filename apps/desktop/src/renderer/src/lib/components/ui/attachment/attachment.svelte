@@ -3,6 +3,7 @@
   import { HugeiconsIcon, type IconSvgElement } from "@hugeicons/svelte";
   import type { Snippet } from "svelte";
 
+  import Hint from "#lib/components/Hint.svelte";
   import { Badge, type BadgeVariant } from "#lib/components/ui/badge/index.js";
   import * as Item from "#lib/components/ui/item/index.js";
   import { cn } from "#lib/utils.js";
@@ -42,9 +43,13 @@
 
   <Item.Content class="min-w-0">
     <div class="flex min-w-0 flex-wrap items-center gap-1.5">
-      <Item.Title class="max-w-full truncate text-xs" {title}>
-        {title}
-      </Item.Title>
+      <Hint text={title} stripTriggerAttrs>
+        {#snippet children(props)}
+          <Item.Title {...props} class="max-w-full truncate text-xs">
+            {title}
+          </Item.Title>
+        {/snippet}
+      </Hint>
       {#if badge}
         <Badge variant={badgeVariant} class="h-4 px-1.5 text-[10px]">
           {badge}

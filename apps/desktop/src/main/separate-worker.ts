@@ -57,6 +57,7 @@ port.on("message", (event) => {
   }
 
   if (msg.type === "start") {
+    if (activeFiber !== null) return;
     const fiber = Effect.runFork(
       separateBatchMedia(msg.options, {
         onItemStart: (itemId) => {

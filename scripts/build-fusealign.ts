@@ -16,7 +16,7 @@ import { cpus, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { FUSEALIGN_REPO_URL } from "../packages/media/src/align.js";
+import { prepareFuseAlignSource } from "../packages/media/src/fusealign-source.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(__dirname, "..");
@@ -83,10 +83,9 @@ async function copyEntryPreservingSymlink(src: string, dest: string): Promise<vo
   }
 }
 
-async function run(cmd: string, args: string[], cwd?: string): Promise<number> {
+async function run(cmd: string, args: string[]): Promise<number> {
   console.log(`> ${cmd} ${args.join(" ")}`);
   const proc = Bun.spawn([cmd, ...args], {
-    cwd,
     stdout: "inherit",
     stderr: "inherit",
     windowsHide: true,
@@ -121,35 +120,7 @@ const cloneDir = join(tempDir, "repo");
 const buildDir = join(tempDir, "build");
 
 try {
-  let code = await run("git", [
-    "clone",
-    "--depth",
-    "1",
-    "--recurse-submodules",
-    "--shallow-submodules",
-    FUSEALIGN_REPO_URL,
-    cloneDir,
-  ]);
-  if (code !== 0) {
-    throw new Error(`git clone failed with exit code ${code}`);
-  }
-
-  // Upstream vad.cpp and resample.cpp include Linux-only <sched.h> for sched_getaffinity().
-  // Guard both with __linux__ so Windows (MSVC) and macOS fall back to hardware_concurrency().
-  for (const rel of ["ggml/src/vad.cpp", "ggml/src/resample.cpp"]) {
-    const filePath = join(cloneDir, rel);
-    const src = await readFile(filePath, "utf8");
-    const patched = src
-      .replace("#include <sched.h>", "#if defined(__linux__)\n#include <sched.h>\n#endif")
-      .replace(
-        /cpu_set_t set;\s*\n\s*int n = 0;\s*\n\s*if \(sched_getaffinity\(0, sizeof\(set\), &set\) == 0\) \{\s*\n\s*n = CPU_COUNT\(&set\);\s*\n\s*\}/,
-        "int n = 0;\n#if defined(__linux__)\n    cpu_set_t set;\n    if (sched_getaffinity(0, sizeof(set), &set) == 0) {\n        n = CPU_COUNT(&set);\n    }\n#endif",
-      );
-    if (patched !== src) {
-      await writeFile(filePath, patched, "utf8");
-      console.log(`Patched ${rel} for cross-platform sched.h compatibility`);
-    }
-  }
+  await prepareFuseAlignSource(cloneDir);
 
   // ggml's GGML_CPU_ALL_VARIANTS supports x86, Linux ARM, and macOS ARM, but not Windows ARM.
   const useDynamicCpuVariants = !(process.platform === "win32" && process.arch === "arm64");
@@ -230,7 +201,7 @@ try {
     cmakeArgs.push("-DGGML_NATIVE=ON", "-DBUILD_SHARED_LIBS=OFF");
   }
 
-  code = await run("cmake", cmakeArgs);
+  let code = await run("cmake", cmakeArgs);
   if (code !== 0) {
     throw new Error(`cmake configure failed with exit code ${code}`);
   }

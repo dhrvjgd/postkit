@@ -9,12 +9,12 @@
     Download01Icon,
     FileAudioIcon,
     Folder01Icon,
-    InformationCircleIcon,
-    Mic01Icon,
     Search01Icon,
+    SpeachToTextIcon,
     Video01Icon,
   } from "@hugeicons/core-free-icons";
   import { HugeiconsIcon } from "@hugeicons/svelte";
+  import { DOWNLOAD_CANCELLED_MESSAGE } from "@postkit/media/rpc";
   import type {
     CaptionMode,
     InstallProgress,
@@ -33,6 +33,8 @@
   import { onMount } from "svelte";
   import { toast } from "svelte-sonner";
 
+  import Hint from "#lib/components/Hint.svelte";
+  import ModelSelectItem from "#lib/components/ModelSelectItem.svelte";
   import PremiereButton from "#lib/components/PremiereButton.svelte";
   import { Attachment } from "#lib/components/ui/attachment/index.js";
   import { Button } from "#lib/components/ui/button/index.js";
@@ -45,6 +47,7 @@
     dirNameOf,
     formatBytes,
     formatDuration,
+    formatModelLabel,
     formatTimestampMs,
     normalizePathKey,
   } from "#lib/format.js";
@@ -52,14 +55,10 @@
   import { autoSendToPremiere } from "#lib/premiere.svelte.js";
   import { desktopRpc, isDesktopRuntime, onRpcMessage } from "#lib/rpc.js";
 
-  interface QueueItem {
-    id: string;
+  import { type BatchItem, createBatchQueue } from "./batch-queue.js";
+
+  interface QueueItem extends BatchItem<TranscribeProgress, TranscribeResult> {
     media: MediaInfo;
-    premiereProject?: PremiereProject;
-    status: "queued" | "running" | "completed" | "failed" | "cancelled";
-    progress: TranscribeProgress | null;
-    result: TranscribeResult | null;
-    error: string | null;
   }
 
   interface Props {
@@ -68,10 +67,17 @@
     isUpdating: boolean;
     onInstallToolchain: () => Promise<void>;
     onActiveJobChange: (running: boolean) => void;
+    onBusyChange?: (busy: boolean) => void;
   }
 
-  let { toolchain, toolchainReady, isUpdating, onInstallToolchain, onActiveJobChange }: Props =
-    $props();
+  let {
+    toolchain,
+    toolchainReady,
+    isUpdating,
+    onInstallToolchain,
+    onActiveJobChange,
+    onBusyChange,
+  }: Props = $props();
 
   const LANGUAGE_OPTIONS = [
     { value: "auto", label: "Auto-detect" },
@@ -136,6 +142,7 @@
   let status = $state<TranscribeStatus | null>(null);
   let setupProgress = $state<InstallProgress | null>(null);
   let settingUp = $state(false);
+  let cancellingDownload = $state(false);
   let downloadTarget = $state<"binary" | "model" | "aligner" | null>(null);
   let deleting = $state(false);
   let deleteConfirmDialogOpen = $state(false);
@@ -167,28 +174,35 @@
       ? savedPrefs.outputDir
       : null,
   );
+  let outputDirIsCustom = $state(
+    typeof savedPrefs.outputDir === "string" && Boolean(savedPrefs.outputDir.trim()),
+  );
+  let showAlignerSetup = $state(false);
 
-  let queue = $state<QueueItem[]>([]);
+  const TRANSCRIPT_PAGE_SIZE = 250;
+  let visibleSegmentLimit = $state(TRANSCRIPT_PAGE_SIZE);
+
+  const batch = $state(createBatchQueue<QueueItem>(autoSendToPremiere));
+  const queue = $derived(batch.items);
   let activeViewerItemId = $state<string | null>(null);
   let standaloneTranscript = $state<ParsedTranscriptFile | null>(null);
   let transcriptDialogOpen = $state(false);
-  let modelInfoDialogOpen = $state(false);
-  let languageSearchQuery = $state("");
   let searchQuery = $state("");
   let copiedHint = $state<string | null>(null);
 
   let probing = $state(false);
-  let activeJobId = $state<string | null>(null);
-  let cancelling = $state(false);
-  const repeatBatch = $derived(!queue.some((item) => item.status === "queued"));
   let errorMessage = $state<string | null>(null);
 
   $effect(() => {
-    onActiveJobChange(Boolean(activeJobId));
+    onActiveJobChange(batch.busy);
   });
 
   $effect(() => {
-    if (selectedModel?.supportsTranslation === false && translateToEnglish) {
+    onBusyChange?.(settingUp || deleting);
+  });
+
+  $effect(() => {
+    if (selectedModel && !selectedModel.supportsTranslation && translateToEnglish) {
       translateToEnglish = false;
     }
   });
@@ -203,8 +217,13 @@
       gapless,
       translateToEnglish,
       outputFormats: [...outputFormats],
-      outputDir,
+      outputDir: outputDirIsCustom ? outputDir : null,
     });
+  });
+
+  $effect(() => {
+    void searchQuery;
+    visibleSegmentLimit = TRANSCRIPT_PAGE_SIZE;
   });
 
   const deviceOptions = $derived(status?.devices ?? []);
@@ -215,6 +234,11 @@
     status?.models.find((m) => m.id === selectedModelId) ?? status?.models[0] ?? null,
   );
   const aligner = $derived(status?.aligner ?? null);
+  const showAlignerCard = $derived(
+    Boolean(aligner) &&
+      (showAlignerSetup ||
+        (tightWordSync && (!aligner?.installed || aligner?.binaryReady === false))),
+  );
   const alignerReady = $derived(
     !tightWordSync || (Boolean(aligner?.installed) && aligner?.binaryReady !== false),
   );
@@ -254,6 +278,7 @@
     standaloneTranscript = null;
     activeViewerItemId = itemId;
     searchQuery = "";
+    visibleSegmentLimit = TRANSCRIPT_PAGE_SIZE;
     transcriptDialogOpen = true;
   }
 
@@ -269,36 +294,52 @@
       activeViewerItemId = null;
       standaloneTranscript = parsed;
       searchQuery = "";
+      visibleSegmentLimit = TRANSCRIPT_PAGE_SIZE;
       transcriptDialogOpen = true;
     } catch (err) {
       errorMessage = err instanceof Error ? err.message : String(err);
     }
   }
 
-  const filteredLanguages = $derived.by(() => {
-    const list = selectedModel?.supportedLanguages ?? [];
-    const q = languageSearchQuery.trim().toLowerCase();
-    if (!q) return list;
-    return list.filter(
-      (lang) => lang.name.toLowerCase().includes(q) || lang.code.toLowerCase().includes(q),
-    );
-  });
+  const languageOptions = $derived([
+    { value: "auto", label: "Auto-detect" },
+    ...(selectedModel?.supportedLanguages?.length
+      ? selectedModel.supportedLanguages.map((l) => ({ value: l.code, label: l.name }))
+      : LANGUAGE_OPTIONS.slice(1)),
+  ]);
+
+  const indexedSegments = $derived.by(() =>
+    (activeTranscript?.segments ?? []).map((seg, index) => ({
+      seg,
+      key: `${seg.startMs}-${seg.endMs}-${index}`,
+      lower: seg.text.toLowerCase(),
+    })),
+  );
 
   const filteredSegments = $derived.by(() => {
-    const segs = activeTranscript?.segments ?? [];
     const q = searchQuery.trim().toLowerCase();
-    if (!q) return segs;
-    return segs.filter((s) => s.text.toLowerCase().includes(q));
+    if (!q) return indexedSegments;
+    return indexedSegments.filter((entry) => entry.lower.includes(q));
   });
+
+  const visibleSegments = $derived(filteredSegments.slice(0, visibleSegmentLimit));
+
+  export function openAlignerSetup() {
+    showAlignerSetup = true;
+    void refreshStatus();
+  }
+
+  export function modelStatus() {
+    return status;
+  }
 
   export async function refreshStatus() {
     if (!isDesktopRuntime) return;
     try {
       const next = await desktopRpc.getTranscribeStatus();
       status = next;
-      const installed = next.models.find((m) => m.installed);
-      if (installed && !next.models.some((m) => m.id === selectedModelId && m.installed)) {
-        selectedModelId = installed.id;
+      if (!next.models.some((m) => m.id === selectedModelId) && next.models[0]) {
+        selectedModelId = next.models[0].id;
       }
       if (
         Array.isArray(next.devices) &&
@@ -311,28 +352,10 @@
     }
   }
 
-  async function handleSetupBinary() {
-    if (!isDesktopRuntime || settingUp) return;
-    settingUp = true;
-    downloadTarget = "binary";
-    errorMessage = null;
-    try {
-      status = await desktopRpc.ensureWhisperBinary();
-      toast.success("whisper.cpp installed");
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      errorMessage = msg;
-      toast.error(msg);
-    } finally {
-      setupProgress = null;
-      downloadTarget = null;
-      settingUp = false;
-    }
-  }
-
   async function handleDownloadModel(modelId: WhisperModelId = selectedModelId) {
     if (!isDesktopRuntime || settingUp || deleting) return;
     settingUp = true;
+    cancellingDownload = false;
     downloadTarget = "model";
     errorMessage = null;
     try {
@@ -341,17 +364,62 @@
       toast.success(`${label} downloaded`);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      errorMessage = msg;
-      toast.error(msg);
+      if (msg.includes(DOWNLOAD_CANCELLED_MESSAGE)) {
+        toast.info(DOWNLOAD_CANCELLED_MESSAGE);
+      } else {
+        errorMessage = msg;
+        toast.error(msg);
+      }
+      void refreshStatus();
     } finally {
       setupProgress = null;
       downloadTarget = null;
+      cancellingDownload = false;
       settingUp = false;
     }
   }
 
+  async function handleInstallRuntime() {
+    if (!isDesktopRuntime || settingUp || deleting) return;
+    settingUp = true;
+    cancellingDownload = false;
+    downloadTarget = "binary";
+    errorMessage = null;
+    try {
+      status = await desktopRpc.ensureWhisperBinary();
+      toast.success("whisper.cpp runtime installed");
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.includes(DOWNLOAD_CANCELLED_MESSAGE)) {
+        toast.info(DOWNLOAD_CANCELLED_MESSAGE);
+      } else {
+        errorMessage = msg;
+        toast.error(msg);
+      }
+      void refreshStatus();
+    } finally {
+      setupProgress = null;
+      downloadTarget = null;
+      cancellingDownload = false;
+      settingUp = false;
+    }
+  }
+
+  async function handleCancelDownload(target: "whisper" | "aligner") {
+    if (!isDesktopRuntime || !settingUp || cancellingDownload) return;
+    cancellingDownload = true;
+    try {
+      await desktopRpc.cancelDownload({ target });
+    } catch (err) {
+      cancellingDownload = false;
+      const msg = err instanceof Error ? err.message : String(err);
+      errorMessage = msg;
+      toast.error(msg);
+    }
+  }
+
   async function handleDeleteModel(modelId: WhisperModelId = selectedModelId) {
-    if (!isDesktopRuntime || settingUp || deleting || activeJobId) return;
+    if (!isDesktopRuntime || settingUp || deleting || batch.busy) return;
     deleting = true;
     errorMessage = null;
     try {
@@ -369,45 +437,36 @@
   }
 
   async function handleSetupAligner() {
-    if (!isDesktopRuntime || settingUp || deleting) return;
+    if (!isDesktopRuntime || !aligner || settingUp || deleting) return;
+    const build = aligner.binaryReady === false;
     settingUp = true;
+    cancellingDownload = false;
     downloadTarget = "aligner";
     errorMessage = null;
     try {
-      status = await desktopRpc.ensureFuseAlignBinary();
-      toast.success("FuseAlign v2 ready");
+      status = build
+        ? await desktopRpc.ensureFuseAlignBinary()
+        : await desktopRpc.downloadAlignerModel();
+      toast.success(build ? "FuseAlign v2 ready" : "FuseAlign v2 model downloaded");
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      errorMessage = msg;
-      toast.error(msg);
+      if (msg.includes(DOWNLOAD_CANCELLED_MESSAGE)) {
+        toast.info(DOWNLOAD_CANCELLED_MESSAGE);
+      } else {
+        errorMessage = msg;
+        toast.error(msg);
+      }
+      void refreshStatus();
     } finally {
       setupProgress = null;
       downloadTarget = null;
-      settingUp = false;
-    }
-  }
-
-  async function handleDownloadAligner() {
-    if (!isDesktopRuntime || settingUp || deleting) return;
-    settingUp = true;
-    downloadTarget = "aligner";
-    errorMessage = null;
-    try {
-      status = await desktopRpc.downloadAlignerModel();
-      toast.success("FuseAlign v2 model downloaded");
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      errorMessage = msg;
-      toast.error(msg);
-    } finally {
-      setupProgress = null;
-      downloadTarget = null;
+      cancellingDownload = false;
       settingUp = false;
     }
   }
 
   async function handleDeleteAligner() {
-    if (!isDesktopRuntime || settingUp || deleting || activeJobId) return;
+    if (!isDesktopRuntime || settingUp || deleting || batch.busy) return;
     deleting = true;
     errorMessage = null;
     try {
@@ -457,9 +516,10 @@
         });
       }
       if (additions.length > 0) {
-        queue = [...queue, ...additions];
+        batch.items = [...queue, ...additions];
         if (!outputDir) {
           outputDir = dirNameOf(additions[0]!.media.filePath) || null;
+          outputDirIsCustom = false;
         }
       }
     }
@@ -484,7 +544,7 @@
       return 0;
     }
 
-    if (!toolchainReady || probing || settingUp || deleting || activeJobId || isUpdating) {
+    if (!toolchainReady || probing || settingUp || deleting || batch.busy || isUpdating) {
       return 0;
     }
 
@@ -515,7 +575,7 @@
       probing ||
       settingUp ||
       deleting ||
-      activeJobId ||
+      batch.busy ||
       isUpdating
     ) {
       return;
@@ -538,12 +598,15 @@
   }
 
   async function handlePickOutputFolder() {
-    if (!isDesktopRuntime || activeJobId) return;
+    if (!isDesktopRuntime || batch.busy) return;
     try {
       const folder = await desktopRpc.pickOutputFolder({
         startingFolder: outputDir ?? undefined,
       });
-      if (folder) outputDir = folder;
+      if (folder) {
+        outputDir = folder;
+        outputDirIsCustom = true;
+      }
     } catch (err) {
       errorMessage = err instanceof Error ? err.message : String(err);
     }
@@ -559,8 +622,9 @@
   }
 
   function removeItem(id: string) {
-    if (activeJobId) return;
-    queue = queue.filter((q) => q.id !== id);
+    if (batch.busy) return;
+    batch.items = queue.filter((q) => q.id !== id);
+    if (queue.length === 0 && !outputDirIsCustom) outputDir = null;
     if (activeViewerItemId === id) {
       activeViewerItemId = null;
       transcriptDialogOpen = false;
@@ -568,8 +632,9 @@
   }
 
   function handleReset() {
-    if (activeJobId) return;
-    queue = [];
+    if (batch.busy) return;
+    batch.items = [];
+    if (!outputDirIsCustom) outputDir = null;
     activeViewerItemId = null;
     transcriptDialogOpen = false;
     errorMessage = null;
@@ -581,66 +646,41 @@
       !isDesktopRuntime ||
       queue.length === 0 ||
       probing ||
-      activeJobId ||
+      batch.busy ||
       !toolReady ||
       isUpdating
     )
       return;
     errorMessage = null;
 
-    // Only an explicit repeat should process and send finished items again.
-    if (repeatBatch) {
-      queue = queue.map((item) => ({
-        ...item,
-        status: "queued",
-        progress: null,
-        result: null,
-        error: null,
-      }));
-    }
-    const pending = queue.filter((item) => item.status === "queued");
-
     try {
-      const { jobId } = await desktopRpc.startBatchTranscribe({
-        items: pending.map((item) => ({
-          id: item.id,
-          inputPath: item.media.filePath,
-          outputDir: outputDir ?? dirNameOf(item.media.filePath),
-          modelId: selectedModelId,
-          language: selectedModel?.forcedLanguage ?? language,
-          formats: [...outputFormats],
-          translateToEnglish:
-            selectedModel?.supportsTranslation === false ? false : translateToEnglish,
-          device: selectedDevice,
-          captionMode,
-          tightWordSync,
-          gapless,
-        })),
-      });
-      activeJobId = jobId;
+      await batch.start((pending) =>
+        desktopRpc.startBatchTranscribe({
+          items: pending.map((item) => ({
+            id: item.id,
+            inputPath: item.media.filePath,
+            outputDir: outputDir ?? dirNameOf(item.media.filePath),
+            modelId: selectedModelId,
+            language: selectedModel?.forcedLanguage ?? language,
+            formats: [...outputFormats],
+            translateToEnglish: Boolean(selectedModel?.supportsTranslation) && translateToEnglish,
+            device: selectedDevice,
+            captionMode,
+            tightWordSync,
+            gapless,
+          })),
+        }),
+      );
     } catch (err) {
       errorMessage = err instanceof Error ? err.message : String(err);
     }
   }
 
   async function handleCancel() {
-    if (!isDesktopRuntime || !activeJobId || cancelling) return;
-    cancelling = true;
-    const jobId = activeJobId;
     try {
-      await desktopRpc.cancelTranscribe({ jobId });
-      if (activeJobId === jobId) {
-        activeJobId = null;
-        queue = queue.map((item) =>
-          item.status === "queued" || item.status === "running"
-            ? { ...item, status: "cancelled", progress: null }
-            : item,
-        );
-      }
+      await batch.cancel(desktopRpc.cancelTranscribe);
     } catch (err) {
       errorMessage = err instanceof Error ? err.message : String(err);
-    } finally {
-      cancelling = false;
     }
   }
 
@@ -652,12 +692,8 @@
         if (copiedHint === label) copiedHint = null;
       }, 1500);
     } catch {
-      errorMessage = "Clipboard write failed.";
+      toast.error("Clipboard write failed.");
     }
-  }
-
-  function updateItem(id: string, patch: Partial<QueueItem>) {
-    queue = queue.map((item) => (item.id === id ? { ...item, ...patch } : item));
   }
 
   onMount(() => {
@@ -666,33 +702,20 @@
       onRpcMessage("whisperSetupProgress", (p) => {
         setupProgress = p.stage === "ready" || !settingUp ? null : p;
       }),
-      onRpcMessage("transcribeItemStart", ({ jobId, itemId }) => {
-        if (jobId === activeJobId) {
-          updateItem(itemId, { status: "running", progress: null, error: null });
-        }
-      }),
-      onRpcMessage("transcribeItemProgress", ({ jobId, itemId, ...progress }) => {
-        if (jobId === activeJobId) {
-          updateItem(itemId, { status: "running", progress });
-        }
-      }),
-      onRpcMessage("transcribeItemComplete", ({ jobId, itemId, ...res }) => {
-        if (jobId === activeJobId) {
-          const item = queue.find((q) => q.id === itemId);
-          if (!item || item.status === "completed") return;
-          updateItem(itemId, { status: "completed", progress: null, result: res });
-          void autoSendToPremiere(res, item.premiereProject);
-        }
-      }),
-      onRpcMessage("transcribeItemError", ({ jobId, itemId, message }) => {
-        if (jobId === activeJobId) {
-          updateItem(itemId, { status: "failed", progress: null, error: message });
-        }
-      }),
+      onRpcMessage("transcribeItemStart", ({ jobId, itemId }) =>
+        batch.progress(jobId, itemId, null),
+      ),
+      onRpcMessage("transcribeItemProgress", ({ jobId, itemId, ...progress }) =>
+        batch.progress(jobId, itemId, progress),
+      ),
+      onRpcMessage("transcribeItemComplete", ({ jobId, itemId, ...result }) =>
+        batch.complete(jobId, itemId, result),
+      ),
+      onRpcMessage("transcribeItemError", ({ jobId, itemId, message }) =>
+        batch.fail(jobId, itemId, message),
+      ),
       onRpcMessage("transcribeBatchComplete", ({ jobId, ...res }) => {
-        if (jobId === activeJobId) {
-          activeJobId = null;
-          cancelling = false;
+        if (batch.finish(jobId, res.results)) {
           if (res.failedCount === 0) {
             toast.success(
               res.completedCount === 1
@@ -710,17 +733,10 @@
           }
         }
       }),
-      onRpcMessage("transcribeBatchCancelled", ({ jobId }) => {
-        if (jobId === activeJobId) {
-          activeJobId = null;
-          cancelling = false;
-          queue = queue.map((item) =>
-            item.status === "queued" || item.status === "running"
-              ? { ...item, status: "cancelled", progress: null }
-              : item,
-          );
-          toast.info("Transcription cancelled");
-        }
+      onRpcMessage("batchStopped", ({ jobId, error }) => {
+        if (!batch.stop(jobId, error)) return;
+        if (error) toast.error(error);
+        else toast.info("Transcription cancelled");
       }),
     ];
     return () => {
@@ -759,50 +775,6 @@
         Setup FFmpeg
       </Button>
     </div>
-  {:else if isDesktopRuntime && status && !binaryReady}
-    <div class="border-border bg-card flex flex-col gap-3 rounded-xl border p-4">
-      <div class="flex items-center justify-between gap-4">
-        <div class="min-w-0 flex-1 space-y-0.5">
-          <h2 class="text-foreground text-sm font-medium">whisper.cpp</h2>
-          <p class="text-muted-foreground text-xs">
-            One-time download to run transcription locally.
-          </p>
-        </div>
-        {#if status.autoInstallSupported}
-          <Button size="sm" class="shrink-0" disabled={settingUp} onclick={handleSetupBinary}>
-            <HugeiconsIcon icon={Download01Icon} size={14} />
-            {settingUp ? "Installing..." : "Install"}
-          </Button>
-        {/if}
-      </div>
-
-      {#if settingUp && downloadTarget === "binary" && setupProgress}
-        <div class="space-y-1.5">
-          <div class="flex items-center justify-between gap-2 text-xs">
-            <span class="text-muted-foreground truncate">{setupProgress.message}</span>
-            {#if setupProgress.percent !== undefined}
-              <span class="text-foreground shrink-0 font-medium tabular-nums">
-                {setupProgress.percent}%
-              </span>
-            {/if}
-          </div>
-          <div class="bg-secondary h-1.5 w-full overflow-hidden rounded-full">
-            {#if setupProgress.percent !== undefined}
-              <div
-                class="bg-primary h-full transition-all duration-150"
-                style:width={`${setupProgress.percent}%`}
-              ></div>
-            {:else}
-              <div class="bg-primary h-full w-1/3 animate-pulse rounded-full"></div>
-            {/if}
-          </div>
-        </div>
-      {/if}
-
-      {#if status.error}
-        <p class="text-destructive text-xs break-words">{status.error}</p>
-      {/if}
-    </div>
   {:else if isDesktopRuntime && status}
     <div class="border-border bg-card flex flex-col gap-2 rounded-xl border px-2.5 py-2">
       <div class="flex items-center gap-2">
@@ -811,58 +783,128 @@
           <Select.Root
             type="single"
             bind:value={selectedModelId}
-            disabled={settingUp || Boolean(activeJobId)}
+            disabled={settingUp || batch.busy}
           >
             <Select.Trigger class="w-full text-xs">
-              {selectedModel ? selectedModel.label : "Select model"}
+              {selectedModel
+                ? formatModelLabel(selectedModel.label, selectedModel.sizeBytes)
+                : "Select model"}
             </Select.Trigger>
             <Select.Content>
               {#each status.models as model (model.id)}
-                <Select.Item value={model.id} label={model.label} class="text-xs" />
+                <ModelSelectItem
+                  value={model.id}
+                  label={formatModelLabel(model.label, model.sizeBytes)}
+                  title={model.label}
+                  description={model.description}
+                  fields={[
+                    {
+                      label: "Languages",
+                      value:
+                        model.languagesLabel ??
+                        `${model.supportedLanguages?.length ?? 0} languages`,
+                    },
+                    {
+                      label: "Translation",
+                      value: model.supportsTranslation ? "Supported (to EN)" : "Not supported",
+                    },
+                    { label: "Accuracy", value: model.accuracy ?? "—" },
+                    { label: "Speed", value: model.speed ?? "—" },
+                    {
+                      label: "Size",
+                      value: formatBytes(model.sizeBytes),
+                      tabular: true,
+                      fullWidth: true,
+                    },
+                  ]}
+                />
               {/each}
             </Select.Content>
           </Select.Root>
         </div>
         {#if selectedModel}
           <div class="flex shrink-0 items-center gap-0.5">
-            <Button
-              variant="ghost"
-              size="icon-sm"
-              class="text-muted-foreground hover:text-foreground shrink-0"
-              aria-label="Model info and supported languages"
-              title="Model info & supported languages"
-              onclick={() => {
-                languageSearchQuery = "";
-                modelInfoDialogOpen = true;
-              }}
-            >
-              <HugeiconsIcon icon={InformationCircleIcon} size={15} />
-            </Button>
             {#if selectedModel.installed}
-              <Button
-                variant="ghost"
-                size="icon-sm"
-                class="text-muted-foreground hover:text-destructive shrink-0"
-                aria-label="Delete model"
-                title="Delete model"
-                disabled={settingUp || deleting || Boolean(activeJobId)}
-                onclick={() => (deleteConfirmDialogOpen = true)}
-              >
-                <HugeiconsIcon icon={Delete02Icon} size={15} />
-              </Button>
+              {#if !binaryReady}
+                {#if settingUp && downloadTarget === "binary"}
+                  <Hint text={cancellingDownload ? "Cancelling..." : "Cancel download"}>
+                    {#snippet children(props)}
+                      <Button
+                        {...props}
+                        variant="outline"
+                        size="icon-sm"
+                        class="shrink-0"
+                        aria-label="Cancel download"
+                        disabled={cancellingDownload}
+                        onclick={() => handleCancelDownload("whisper")}
+                      >
+                        <HugeiconsIcon icon={Cancel01Icon} size={15} />
+                      </Button>
+                    {/snippet}
+                  </Hint>
+                {:else}
+                  <Hint text="Install whisper.cpp runtime">
+                    {#snippet children(props)}
+                      <Button
+                        {...props}
+                        size="icon-sm"
+                        class="shrink-0"
+                        aria-label="Install runtime"
+                        disabled={settingUp || deleting || batch.busy}
+                        onclick={handleInstallRuntime}
+                      >
+                        <HugeiconsIcon icon={Download01Icon} size={15} />
+                      </Button>
+                    {/snippet}
+                  </Hint>
+                {/if}
+              {/if}
+              <Hint text="Delete model">
+                {#snippet children(props)}
+                  <Button
+                    {...props}
+                    variant="ghost"
+                    size="icon-sm"
+                    class="text-muted-foreground hover:text-destructive shrink-0"
+                    aria-label="Delete model"
+                    disabled={settingUp || deleting || batch.busy}
+                    onclick={() => (deleteConfirmDialogOpen = true)}
+                  >
+                    <HugeiconsIcon icon={Delete02Icon} size={15} />
+                  </Button>
+                {/snippet}
+              </Hint>
+            {:else if settingUp && downloadTarget === "model"}
+              <Hint text={cancellingDownload ? "Cancelling..." : "Cancel download"}>
+                {#snippet children(props)}
+                  <Button
+                    {...props}
+                    variant="outline"
+                    size="icon-sm"
+                    class="shrink-0"
+                    aria-label="Cancel download"
+                    disabled={cancellingDownload}
+                    onclick={() => handleCancelDownload("whisper")}
+                  >
+                    <HugeiconsIcon icon={Cancel01Icon} size={15} />
+                  </Button>
+                {/snippet}
+              </Hint>
             {:else}
-              <Button
-                size="icon-sm"
-                class="shrink-0"
-                aria-label={downloadTarget === "model" ? "Downloading model" : "Download model"}
-                title={downloadTarget === "model"
-                  ? "Downloading..."
-                  : `Download (${formatBytes(selectedModel.sizeBytes)})`}
-                disabled={settingUp || deleting || Boolean(activeJobId)}
-                onclick={() => handleDownloadModel(selectedModelId)}
-              >
-                <HugeiconsIcon icon={Download01Icon} size={15} />
-              </Button>
+              <Hint text={`Download (${formatBytes(selectedModel.sizeBytes)})`}>
+                {#snippet children(props)}
+                  <Button
+                    {...props}
+                    size="icon-sm"
+                    class="shrink-0"
+                    aria-label="Download model"
+                    disabled={settingUp || deleting || batch.busy}
+                    onclick={() => handleDownloadModel(selectedModelId)}
+                  >
+                    <HugeiconsIcon icon={Download01Icon} size={15} />
+                  </Button>
+                {/snippet}
+              </Hint>
             {/if}
           </div>
         {/if}
@@ -875,10 +917,14 @@
             <Select.Root
               type="single"
               bind:value={selectedDevice}
-              disabled={settingUp || Boolean(activeJobId)}
+              disabled={!binaryReady || settingUp || batch.busy}
             >
               <Select.Trigger class="w-full text-xs">
-                {selectedDeviceOption?.label ?? "Auto"}
+                {selectedModel?.installed && !binaryReady
+                  ? "Runtime not installed"
+                  : !binaryReady
+                    ? "Model not downloaded"
+                    : (selectedDeviceOption?.label ?? "Auto")}
               </Select.Trigger>
               <Select.Content>
                 {#each deviceOptions as opt (opt.id)}
@@ -897,7 +943,7 @@
         </div>
       {/if}
 
-      {#if settingUp && downloadTarget === "model" && setupProgress}
+      {#if settingUp && (downloadTarget === "model" || downloadTarget === "binary") && setupProgress}
         <div class="flex flex-col gap-1.5 pt-0.5">
           <div class="flex items-center justify-between text-xs">
             <span class="truncate font-medium">{setupProgress.message}</span>
@@ -905,14 +951,16 @@
               <span class="text-muted-foreground tabular-nums">{setupProgress.percent}%</span>
             {/if}
           </div>
-          {#if setupProgress.percent !== undefined}
-            <div class="bg-secondary h-1.5 w-full overflow-hidden rounded-full">
+          <div class="bg-secondary h-1.5 w-full overflow-hidden rounded-full">
+            {#if setupProgress.percent !== undefined}
               <div
                 class="bg-primary h-full transition-all duration-150"
                 style:width={`${setupProgress.percent}%`}
               ></div>
-            </div>
-          {/if}
+            {:else}
+              <div class="bg-primary h-full w-1/3 animate-pulse rounded-full"></div>
+            {/if}
+          </div>
         </div>
       {/if}
     </div>
@@ -928,7 +976,7 @@
       <div
         class="border-border bg-background text-muted-foreground group-hover:text-foreground group-disabled:text-muted-foreground flex size-11 items-center justify-center rounded-full border transition-colors"
       >
-        <HugeiconsIcon icon={Mic01Icon} size={20} />
+        <HugeiconsIcon icon={SpeachToTextIcon} size={20} />
       </div>
       <div class="space-y-1">
         <p class="text-sm font-medium">
@@ -1006,7 +1054,7 @@
           {#snippet actions()}
             {#if item.status === "completed"}
               <HugeiconsIcon icon={CheckmarkCircle02Icon} size={15} class="text-emerald-500" />
-            {:else if !activeJobId}
+            {:else if !batch.busy}
               <Button
                 variant="ghost"
                 class="text-muted-foreground hover:text-foreground h-max w-max p-1"
@@ -1020,7 +1068,7 @@
         </Attachment>
       {/each}
 
-      {#if !activeJobId}
+      {#if !batch.busy}
         <div class="flex justify-end">
           <Button
             variant="ghost"
@@ -1046,12 +1094,12 @@
             </Select.Content>
           </Select.Root>
         {:else}
-          <Select.Root type="single" bind:value={language} disabled={Boolean(activeJobId)}>
+          <Select.Root type="single" bind:value={language} disabled={batch.busy}>
             <Select.Trigger class="w-full text-xs">
-              {LANGUAGE_OPTIONS.find((l) => l.value === language)?.label ?? "Auto-detect"}
+              {languageOptions.find((l) => l.value === language)?.label ?? "Auto-detect"}
             </Select.Trigger>
             <Select.Content>
-              {#each LANGUAGE_OPTIONS as opt (opt.value)}
+              {#each languageOptions as opt (opt.value)}
                 <Select.Item value={opt.value} label={opt.label} class="text-xs" />
               {/each}
             </Select.Content>
@@ -1061,7 +1109,7 @@
 
       <div class="flex flex-col gap-1.5">
         <span class="text-muted-foreground text-xs font-medium">Caption Mode</span>
-        <Select.Root type="single" bind:value={captionMode} disabled={Boolean(activeJobId)}>
+        <Select.Root type="single" bind:value={captionMode} disabled={batch.busy}>
           <Select.Trigger class="w-full text-xs">
             {CAPTION_MODE_OPTIONS.find((m) => m.value === captionMode)?.label ?? "Standard"}
           </Select.Trigger>
@@ -1080,7 +1128,7 @@
             {const active = $derived(outputFormats.includes(fmt))}
             <button
               type="button"
-              disabled={Boolean(activeJobId)}
+              disabled={batch.busy}
               class="cursor-pointer rounded-md border px-2.5 py-1 text-xs font-medium uppercase transition-colors disabled:opacity-50 {active
                 ? 'border-primary bg-primary text-primary-foreground'
                 : 'border-border bg-card text-muted-foreground hover:text-foreground'}"
@@ -1090,118 +1138,188 @@
             </button>
           {/each}
           <div class="ml-auto flex flex-wrap items-center gap-3">
-            <label
-              class="text-muted-foreground flex cursor-pointer items-center gap-1.5 text-xs"
-              title="Aligns every word precisely to the speech across English, Hindi, Hinglish, and other languages"
+            <Hint
+              text="Aligns every word precisely to the speech across 73 languages"
+              stripTriggerAttrs
             >
-              <Checkbox bind:checked={tightWordSync} disabled={Boolean(activeJobId) || settingUp} />
-              Precise sync
-            </label>
-            <label
-              class="text-muted-foreground flex cursor-pointer items-center gap-1.5 text-xs"
-              title="Extends each word or line's end time to match the start of the next cue so there are no gaps on your editing timeline"
+              {#snippet children(props)}
+                <label
+                  {...props}
+                  class="text-muted-foreground flex cursor-pointer items-center gap-1.5 text-xs"
+                >
+                  <Checkbox bind:checked={tightWordSync} disabled={batch.busy || settingUp} />
+                  Precise Sync
+                </label>
+              {/snippet}
+            </Hint>
+            <Hint
+              text="Extends each word or line's end time to match the start of the next cue so there are no gaps in the editing timeline"
+              stripTriggerAttrs
             >
-              <Checkbox bind:checked={gapless} disabled={Boolean(activeJobId)} />
-              No gaps
-            </label>
-            {#if selectedModel?.supportsTranslation !== false}
+              {#snippet children(props)}
+                <label
+                  {...props}
+                  class="text-muted-foreground flex cursor-pointer items-center gap-1.5 text-xs"
+                >
+                  <Checkbox bind:checked={gapless} disabled={batch.busy} />
+                  No Gaps
+                </label>
+              {/snippet}
+            </Hint>
+            {#if Boolean(selectedModel?.supportsTranslation)}
               <label class="text-muted-foreground flex cursor-pointer items-center gap-1.5 text-xs">
-                <Checkbox bind:checked={translateToEnglish} disabled={Boolean(activeJobId)} />
-                Translate to English
+                <Checkbox bind:checked={translateToEnglish} disabled={batch.busy} />
+                Translate To English
               </label>
             {/if}
           </div>
         </div>
-        {#if tightWordSync && aligner}
-          <div
-            class="border-border bg-card flex flex-col gap-1.5 rounded-xl border py-1.5 pr-1.5 pl-2.5 text-xs"
-          >
-            <div class="flex min-h-7 items-center justify-between gap-2">
-              <div class="min-w-0 flex-1">
-                <p class="text-foreground truncate font-medium">
-                  {aligner.label} ({formatBytes(aligner.sizeBytes)})
+      </div>
+
+      {#if isDesktopRuntime && showAlignerCard && aligner}
+        <div
+          class="border-border bg-card flex flex-col gap-1.5 rounded-xl border py-2 pr-2 pl-2.5 text-xs sm:col-span-2"
+        >
+          <div class="flex min-h-7 items-center justify-between gap-2">
+            <div class="min-w-0 flex-1">
+              <p class="text-foreground truncate font-medium">
+                {aligner.label} ({formatBytes(aligner.sizeBytes)})
+              </p>
+              <p class="text-muted-foreground text-[11px] leading-snug">
+                Required for precise sync.
+              </p>
+              {#if aligner.binaryReady === false && !aligner.buildToolsAvailable}
+                <p class="text-[11px] leading-snug text-amber-500">
+                  Missing build tools: requires git, cmake, and a C++ compiler.
                 </p>
-                <p class="text-muted-foreground text-[11px] leading-snug">
-                  Required for precise sync.
-                </p>
-              </div>
-              {#if aligner.binaryReady === false}
-                <Button
-                  size="icon-sm"
-                  class="shrink-0"
-                  aria-label={downloadTarget === "aligner"
-                    ? "Installing FuseAlign CLI"
-                    : "Build FuseAlign CLI"}
-                  title={downloadTarget === "aligner"
-                    ? "Installing..."
-                    : aligner.buildToolsAvailable
-                      ? "Build FuseAlign CLI"
-                      : "Requires git, cmake, and a C++ compiler"}
-                  disabled={!aligner.buildToolsAvailable ||
-                    settingUp ||
-                    deleting ||
-                    Boolean(activeJobId)}
-                  onclick={handleSetupAligner}
+              {/if}
+            </div>
+            <div class="flex shrink-0 items-center gap-0.5">
+              {#if settingUp && downloadTarget === "aligner"}
+                <Hint text={cancellingDownload ? "Cancelling..." : "Cancel FuseAlign setup"}>
+                  {#snippet children(props)}
+                    <Button
+                      {...props}
+                      variant="outline"
+                      size="icon-sm"
+                      class="shrink-0"
+                      aria-label="Cancel FuseAlign setup"
+                      disabled={cancellingDownload}
+                      onclick={() => handleCancelDownload("aligner")}
+                    >
+                      <HugeiconsIcon icon={Cancel01Icon} size={15} />
+                    </Button>
+                  {/snippet}
+                </Hint>
+              {:else if aligner.binaryReady === false}
+                <Hint
+                  text={aligner.buildToolsAvailable
+                    ? "Build FuseAlign CLI"
+                    : "Requires git, cmake, and a C++ compiler"}
+                  stripTriggerAttrs={!aligner.buildToolsAvailable}
                 >
-                  <HugeiconsIcon icon={Download01Icon} size={15} />
-                </Button>
+                  {#snippet children(props)}
+                    <span
+                      {...aligner.buildToolsAvailable ? {} : props}
+                      class="inline-flex shrink-0"
+                    >
+                      <Button
+                        {...aligner.buildToolsAvailable ? props : {}}
+                        size="icon-sm"
+                        class="shrink-0"
+                        aria-label="Build FuseAlign CLI"
+                        disabled={!aligner.buildToolsAvailable ||
+                          settingUp ||
+                          deleting ||
+                          batch.busy}
+                        onclick={handleSetupAligner}
+                      >
+                        <HugeiconsIcon icon={Download01Icon} size={15} />
+                      </Button>
+                    </span>
+                  {/snippet}
+                </Hint>
               {:else if aligner.installed}
+                <Hint text="Delete aligner model">
+                  {#snippet children(props)}
+                    <Button
+                      {...props}
+                      variant="ghost"
+                      size="icon-sm"
+                      class="text-muted-foreground hover:text-destructive shrink-0"
+                      aria-label="Delete aligner model"
+                      disabled={settingUp || deleting || batch.busy}
+                      onclick={() => (deleteAlignerDialogOpen = true)}
+                    >
+                      <HugeiconsIcon icon={Delete02Icon} size={15} />
+                    </Button>
+                  {/snippet}
+                </Hint>
+              {:else}
+                <Hint text={`Download (${formatBytes(aligner.sizeBytes)})`}>
+                  {#snippet children(props)}
+                    <Button
+                      {...props}
+                      size="icon-sm"
+                      class="shrink-0"
+                      aria-label="Download aligner model"
+                      disabled={settingUp || deleting || batch.busy}
+                      onclick={handleSetupAligner}
+                    >
+                      <HugeiconsIcon icon={Download01Icon} size={15} />
+                    </Button>
+                  {/snippet}
+                </Hint>
+              {/if}
+              {#if showAlignerSetup && !tightWordSync && !settingUp}
                 <Button
                   variant="ghost"
                   size="icon-sm"
-                  class="text-muted-foreground hover:text-destructive shrink-0"
-                  aria-label="Delete aligner model"
-                  title="Delete aligner model"
-                  disabled={settingUp || deleting || Boolean(activeJobId)}
-                  onclick={() => (deleteAlignerDialogOpen = true)}
+                  class="text-muted-foreground hover:text-foreground shrink-0"
+                  aria-label="Dismiss FuseAlign setup"
+                  onclick={() => (showAlignerSetup = false)}
                 >
-                  <HugeiconsIcon icon={Delete02Icon} size={15} />
-                </Button>
-              {:else}
-                <Button
-                  size="icon-sm"
-                  class="shrink-0"
-                  aria-label={downloadTarget === "aligner"
-                    ? "Downloading aligner model"
-                    : "Download aligner model"}
-                  title={downloadTarget === "aligner"
-                    ? "Downloading..."
-                    : `Download (${formatBytes(aligner.sizeBytes)})`}
-                  disabled={settingUp || deleting || Boolean(activeJobId)}
-                  onclick={handleDownloadAligner}
-                >
-                  <HugeiconsIcon icon={Download01Icon} size={15} />
+                  <HugeiconsIcon icon={Cancel01Icon} size={14} />
                 </Button>
               {/if}
             </div>
-            {#if settingUp && downloadTarget === "aligner" && setupProgress}
-              <div class="flex flex-col gap-1.5 pr-1.5 pb-1">
-                <div class="flex items-center justify-between text-xs">
-                  <span class="truncate font-medium">{setupProgress.message}</span>
-                  {#if setupProgress.percent !== undefined}
-                    <span class="text-muted-foreground tabular-nums">{setupProgress.percent}%</span>
-                  {/if}
-                </div>
+          </div>
+          {#if settingUp && downloadTarget === "aligner" && setupProgress}
+            <div class="flex flex-col gap-1.5 pr-1 pb-0.5">
+              <div class="flex items-center justify-between text-xs">
+                <span class="truncate font-medium">{setupProgress.message}</span>
                 {#if setupProgress.percent !== undefined}
-                  <div class="bg-secondary h-1.5 w-full overflow-hidden rounded-full">
-                    <div
-                      class="bg-primary h-full transition-all duration-150"
-                      style:width={`${setupProgress.percent}%`}
-                    ></div>
-                  </div>
+                  <span class="text-muted-foreground tabular-nums">{setupProgress.percent}%</span>
                 {/if}
               </div>
-            {/if}
-          </div>
-        {/if}
-      </div>
+              <div class="bg-secondary h-1.5 w-full overflow-hidden rounded-full">
+                {#if setupProgress.percent !== undefined}
+                  <div
+                    class="bg-primary h-full transition-all duration-150"
+                    style:width={`${setupProgress.percent}%`}
+                  ></div>
+                {:else}
+                  <div class="bg-primary h-full w-1/3 animate-pulse rounded-full"></div>
+                {/if}
+              </div>
+            </div>
+          {/if}
+        </div>
+      {/if}
 
       <div class="flex flex-col gap-1.5 sm:col-span-2">
         <span class="text-muted-foreground text-xs font-medium">Output Folder</span>
         <div class="flex items-center gap-2">
           <Input
-            bind:value={() => outputDir ?? "", (v) => (outputDir = v.trim() || null)}
-            disabled={Boolean(activeJobId)}
+            bind:value={
+              () => outputDir ?? "",
+              (v) => {
+                const next = v.trim() || null;
+                outputDir = next;
+                outputDirIsCustom = Boolean(next);
+              }
+            }
+            disabled={batch.busy}
             placeholder="Same folder as source file"
             class="h-8 font-mono text-xs md:text-xs"
           />
@@ -1209,7 +1327,7 @@
             variant="outline"
             size="icon"
             aria-label="Choose output folder"
-            disabled={Boolean(activeJobId)}
+            disabled={batch.busy}
             onclick={handlePickOutputFolder}
           >
             <HugeiconsIcon icon={Folder01Icon} size={14} />
@@ -1219,10 +1337,15 @@
     </section>
 
     <div class="flex items-center justify-end gap-2">
-      {#if activeJobId}
-        <Button variant="destructive" size="sm" disabled={cancelling} onclick={handleCancel}>
+      {#if batch.busy}
+        <Button
+          variant="destructive"
+          size="sm"
+          disabled={batch.starting || batch.cancelling}
+          onclick={handleCancel}
+        >
           <HugeiconsIcon icon={Cancel01Icon} size={14} />
-          {cancelling ? "Cancelling..." : "Cancel"}
+          {batch.cancelling ? "Cancelling..." : "Cancel"}
         </Button>
       {:else}
         <Button variant="ghost" size="icon" aria-label="Clear" onclick={handleReset}>
@@ -1230,10 +1353,16 @@
         </Button>
         <Button
           class="px-3.5"
-          disabled={!toolReady || probing || settingUp || isUpdating}
+          disabled={!toolReady || probing || settingUp || deleting || isUpdating}
           onclick={handleStart}
         >
-          {repeatBatch ? "Transcribe again" : "Transcribe"}
+          {batch.action === "repeat"
+            ? "Transcribe again"
+            : batch.action === "retry"
+              ? "Retry failed"
+              : batch.action === "remaining"
+                ? "Run remaining"
+                : "Transcribe"}
         </Button>
       {/if}
     </div>
@@ -1300,27 +1429,43 @@
           <p class="text-muted-foreground py-10 text-center text-xs">No matching segments.</p>
         {:else}
           <div class="divide-border/50 flex flex-col divide-y">
-            {#each filteredSegments as seg, idx (idx)}
-              <button
-                type="button"
-                class="hover:bg-accent/50 flex cursor-pointer items-start gap-3 rounded-md px-2.5 py-2 text-left transition-colors"
-                onclick={() => copyText(seg.text, `seg-${idx}`)}
-                title="Click to copy line"
-              >
-                <span
-                  class="text-muted-foreground min-w-18 shrink-0 font-mono text-[11px] tabular-nums"
-                >
-                  {formatTimestampMs(seg.startMs)}
-                </span>
-                <span class="text-foreground min-w-0 flex-1 text-xs leading-relaxed">
-                  {seg.text}
-                </span>
-                {#if copiedHint === `seg-${idx}`}
-                  <span class="text-muted-foreground shrink-0 text-[10px]">Copied</span>
-                {/if}
-              </button>
+            {#each visibleSegments as entry (entry.key)}
+              <Hint text="Click to copy line">
+                {#snippet children(props)}
+                  <button
+                    {...props}
+                    type="button"
+                    class="hover:bg-accent/50 flex cursor-pointer items-start gap-3 rounded-md px-2.5 py-2 text-left transition-colors"
+                    onclick={() => copyText(entry.seg.text, `seg-${entry.key}`)}
+                  >
+                    <span
+                      class="text-muted-foreground min-w-18 shrink-0 font-mono text-[11px] tabular-nums"
+                    >
+                      {formatTimestampMs(entry.seg.startMs)}
+                    </span>
+                    <span class="text-foreground min-w-0 flex-1 text-xs leading-relaxed">
+                      {entry.seg.text}
+                    </span>
+                    {#if copiedHint === `seg-${entry.key}`}
+                      <span class="text-muted-foreground shrink-0 text-[10px]">Copied</span>
+                    {/if}
+                  </button>
+                {/snippet}
+              </Hint>
             {/each}
           </div>
+          {#if filteredSegments.length > visibleSegmentLimit}
+            <div class="flex justify-center py-2">
+              <Button
+                variant="outline"
+                size="sm"
+                onclick={() => (visibleSegmentLimit += TRANSCRIPT_PAGE_SIZE)}
+              >
+                Show {Math.min(TRANSCRIPT_PAGE_SIZE, filteredSegments.length - visibleSegmentLimit)}
+                more ({filteredSegments.length - visibleSegmentLimit} remaining)
+              </Button>
+            </div>
+          {/if}
         {/if}
       </ScrollArea>
 
@@ -1347,145 +1492,22 @@
   </Dialog.Content>
 </Dialog.Root>
 
-<Dialog.Root bind:open={modelInfoDialogOpen}>
-  <Dialog.Content class="flex h-[75vh] w-[calc(100%-2rem)] max-w-lg flex-col gap-0 p-0">
-    {#if selectedModel}
-      <Dialog.Header class="border-border gap-1.5 border-b p-4 pr-12">
-        <Dialog.Title class="truncate">{selectedModel.label}</Dialog.Title>
-        <Dialog.Description>{selectedModel.description}</Dialog.Description>
-      </Dialog.Header>
-
-      <div class="flex min-h-0 flex-1 flex-col gap-4 overflow-hidden p-4">
-        <div
-          class="border-border/70 bg-background/60 grid grid-cols-2 gap-x-4 gap-y-3 rounded-lg border p-3"
-        >
-          <div class="min-w-0">
-            <span
-              class="text-muted-foreground block text-[10px] font-medium tracking-wider uppercase"
-            >
-              Languages
-            </span>
-            <span class="text-foreground block text-xs font-medium">
-              {selectedModel.languagesLabel ??
-                `${selectedModel.supportedLanguages?.length ?? 0} languages`}
-            </span>
-          </div>
-          <div class="min-w-0">
-            <span
-              class="text-muted-foreground block text-[10px] font-medium tracking-wider uppercase"
-            >
-              Translation
-            </span>
-            <span class="text-foreground block text-xs font-medium">
-              {selectedModel.supportsTranslation ? "Supported (to EN)" : "Not supported"}
-            </span>
-          </div>
-          <div class="min-w-0">
-            <span
-              class="text-muted-foreground block text-[10px] font-medium tracking-wider uppercase"
-            >
-              Accuracy
-            </span>
-            <span class="text-foreground block truncate text-xs font-medium">
-              {selectedModel.accuracy ?? "—"}
-            </span>
-          </div>
-          <div class="min-w-0">
-            <span
-              class="text-muted-foreground block text-[10px] font-medium tracking-wider uppercase"
-            >
-              Speed
-            </span>
-            <span class="text-foreground block truncate text-xs font-medium">
-              {selectedModel.speed ?? "—"}
-            </span>
-          </div>
-          <div class="min-w-0">
-            <span
-              class="text-muted-foreground block text-[10px] font-medium tracking-wider uppercase"
-            >
-              File
-            </span>
-            <span
-              class="text-foreground block truncate font-mono text-[11px]"
-              title={selectedModel.fileName}
-            >
-              {selectedModel.fileName}
-            </span>
-          </div>
-          <div class="min-w-0">
-            <span
-              class="text-muted-foreground block text-[10px] font-medium tracking-wider uppercase"
-            >
-              Size
-            </span>
-            <span class="text-foreground block text-xs font-medium tabular-nums">
-              {formatBytes(selectedModel.sizeBytes)}
-            </span>
-          </div>
-        </div>
-
-        {#if selectedModel.supportedLanguages && selectedModel.supportedLanguages.length > 0}
-          <div class="flex min-h-0 flex-1 flex-col gap-2.5">
-            <div class="relative">
-              <HugeiconsIcon
-                icon={Search01Icon}
-                size={12}
-                class="text-muted-foreground pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2"
-              />
-              <Input
-                bind:value={languageSearchQuery}
-                placeholder="Search by language or code..."
-                class="h-8 pl-7.5 text-xs md:text-xs"
-              />
-            </div>
-            <ScrollArea
-              class="border-border/70 bg-background/40 min-h-0 flex-1 rounded-lg border"
-              viewportClass="p-2"
-            >
-              {#if filteredLanguages.length === 0}
-                <p class="text-muted-foreground py-8 text-center text-xs">No matching languages.</p>
-              {:else}
-                <div class="grid grid-cols-2 gap-1">
-                  {#each filteredLanguages as lang (lang.code)}
-                    <div
-                      class="hover:bg-accent/50 flex items-center justify-between gap-2 rounded-md px-2 py-1.5 text-xs"
-                    >
-                      <span class="text-foreground truncate">{lang.name}</span>
-                      <span class="text-muted-foreground shrink-0 font-mono text-[10px] uppercase">
-                        {lang.code}
-                      </span>
-                    </div>
-                  {/each}
-                </div>
-              {/if}
-            </ScrollArea>
-          </div>
-        {:else}
-          <p class="text-muted-foreground text-xs">
-            Restart PostKit to load the full supported language list for this model.
-          </p>
-        {/if}
-      </div>
-
-      {#if !selectedModel.installed}
-        <Dialog.Footer class="border-border border-t px-4 py-3">
-          <Button
-            class="w-full"
-            disabled={settingUp || Boolean(activeJobId)}
-            onclick={() => handleDownloadModel(selectedModelId)}
-          >
-            <HugeiconsIcon icon={Download01Icon} size={14} />
-            {settingUp ? "Downloading..." : `Download (${formatBytes(selectedModel.sizeBytes)})`}
-          </Button>
-        </Dialog.Footer>
-      {/if}
-    {/if}
-  </Dialog.Content>
-</Dialog.Root>
-
-<Dialog.Root bind:open={deleteConfirmDialogOpen}>
-  <Dialog.Content class="w-[calc(100%-2rem)] max-w-sm">
+<Dialog.Root
+  open={deleteConfirmDialogOpen}
+  onOpenChange={(open) => {
+    if (!deleting) deleteConfirmDialogOpen = open;
+  }}
+>
+  <Dialog.Content
+    class="w-[calc(100%-2rem)] max-w-sm"
+    showCloseButton={!deleting}
+    onEscapeKeydown={(e) => {
+      if (deleting) e.preventDefault();
+    }}
+    onInteractOutside={(e) => {
+      if (deleting) e.preventDefault();
+    }}
+  >
     {#if selectedModel}
       <Dialog.Header>
         <Dialog.Title>Delete model?</Dialog.Title>
@@ -1514,8 +1536,22 @@
   </Dialog.Content>
 </Dialog.Root>
 
-<Dialog.Root bind:open={deleteAlignerDialogOpen}>
-  <Dialog.Content class="w-[calc(100%-2rem)] max-w-sm">
+<Dialog.Root
+  open={deleteAlignerDialogOpen}
+  onOpenChange={(open) => {
+    if (!deleting) deleteAlignerDialogOpen = open;
+  }}
+>
+  <Dialog.Content
+    class="w-[calc(100%-2rem)] max-w-sm"
+    showCloseButton={!deleting}
+    onEscapeKeydown={(e) => {
+      if (deleting) e.preventDefault();
+    }}
+    onInteractOutside={(e) => {
+      if (deleting) e.preventDefault();
+    }}
+  >
     {#if aligner}
       <Dialog.Header>
         <Dialog.Title>Delete aligner model?</Dialog.Title>

@@ -3,13 +3,16 @@ import { entrypoints, storage, versions } from "uxp";
 
 import {
   activeProject,
+  activeSequenceInfo,
+  exportTimelineAudio,
   getSelection,
   importOutputs,
   pathsForTool,
   projectInfo,
   watchSelection,
 } from "./premiere.ts";
-import type { ImportRequest, Selection, SelectionSource, Tool } from "./premiere.ts";
+import type { ExportRequest, ImportRequest, Selection, SelectionSource, Tool } from "./premiere.ts";
+import { TimelineSelection } from "./timeline-selection.ts";
 
 function byId<T extends HTMLElement = HTMLElement>(id: string): T {
   return document.getElementById(id) as T;
@@ -21,7 +24,8 @@ const show = (id: string, visible: boolean): void => {
 const message = (text: string): void => {
   byId("message").textContent = text;
 };
-const tools: Tool[] = ["transcribe", "vocal-separator", "hdr-to-sdr"];
+const legacyTools: Tool[] = ["transcribe", "vocal-separator", "hdr-to-sdr"];
+const tools: Tool[] = [...legacyTools, "audio-cleanup"];
 const keyName = "postkit-pairing-key";
 const validKey = /^[0-9a-f]{32}$/;
 
@@ -30,11 +34,15 @@ interface Session {
   key: string;
   saveKey: boolean;
   revision: number;
+  timeline: TimelineSelection;
   connected?: boolean;
   sending?: boolean;
   refreshing?: boolean;
   selection: Selection | null;
+  handoffTools: Tool[];
   projectId?: string | null;
+  workflowKey?: string;
+  workflows?: PanelWorkflows;
   unwatch: () => void;
   pollTimer?: ReturnType<typeof setTimeout>;
   refreshTimer?: ReturnType<typeof setTimeout>;
@@ -48,7 +56,11 @@ const errorMessage = (error: unknown, fallback: string): string =>
   error instanceof Error && error.message ? error.message : fallback;
 
 // UXP supports XHR timeouts even on hosts without AbortController.
-function post<T>(key: string, route: "poll" | "send" | "result", body: unknown): Promise<T> {
+function post<T>(
+  key: string,
+  route: "poll" | "send" | "result" | "workflow",
+  body: unknown,
+): Promise<T> {
   return new Promise<T>((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     // UXP can reject numeric hosts. Keep this origin identical to the manifest permission.
@@ -99,8 +111,10 @@ function renderSelection(selection: Selection | null, error?: string): void {
   show("actions", count > 0);
   for (const tool of tools) {
     const paths = count && selection ? pathsForTool(selection, tool) : [];
-    show(tool, paths.length > 0);
-    byId<HTMLButtonElement>(tool).disabled = !session?.connected || Boolean(session.sending);
+    const available = paths.length > 0 && session?.handoffTools.includes(tool);
+    show(tool, Boolean(available));
+    byId<HTMLButtonElement>(tool).disabled =
+      !available || !session?.connected || Boolean(session.sending);
   }
 }
 
@@ -131,16 +145,19 @@ function refresh(trigger?: SelectionSource | "poll"): void {
     if (background && (current.sending || (next === previous && !error))) return;
     current.selection = next;
     renderSelection(next, error);
+    if (trigger === "Timeline") void refreshWorkflowSelection(current);
   }, 70);
 }
 
 async function send(tool: Tool): Promise<void> {
   const current = session;
   if (!current?.connected || !current.selection || current.refreshing || current.sending) return;
+  if (!current.handoffTools.includes(tool)) return;
   const { selection, ppro } = current;
   const revision = current.revision;
   current.sending = true;
   renderSelection(selection);
+  renderWorkflows(current);
   message("Sending to PostKit…");
   try {
     const filePaths = pathsForTool(selection, tool);
@@ -167,46 +184,172 @@ async function send(tool: Tool): Promise<void> {
     if (current === session) message(errorMessage(error, "Could not send to PostKit."));
   } finally {
     current.sending = false;
-    if (current === session) renderSelection(current.selection);
+    if (current === session) {
+      renderSelection(current.selection);
+      renderWorkflows(current);
+    }
   }
 }
 
-async function receive(current: Session, request: ImportRequest): Promise<void> {
+interface PanelWorkflows {
+  items: { id: string; name: string; selectionOnly?: boolean }[];
+  busy: boolean;
+  message: string;
+}
+
+async function refreshWorkflowSelection(current: Session) {
+  if (!current.workflows?.items.some((item) => item.selectionOnly)) return;
+  await current.timeline.refresh();
+  if (current === session) renderWorkflows(current);
+}
+
+function renderWorkflows(current: Session) {
+  const { workflows } = current;
+  const timeline = current.timeline.current;
+  const { projectId, sequence, selectedAudioCount = 0 } = timeline ?? {};
+  show("workflows", Boolean(workflows?.items.length));
+  if (!workflows) return;
+  const hasSelectionOnly = workflows.items.some((item) => item.selectionOnly);
+  const hasFullMix = workflows.items.some((item) => !item.selectionOnly);
+  byId("sequence").textContent = !sequence
+    ? "Open a sequence to run."
+    : hasSelectionOnly && hasFullMix
+      ? `${sequence.name} · Full mix or selected clips`
+      : hasSelectionOnly
+        ? `${sequence.name} · ${
+            selectedAudioCount
+              ? `${selectedAudioCount} audio ${selectedAudioCount === 1 ? "clip" : "clips"} selected`
+              : "Select audio clips"
+          }`
+        : sequence.name + " · Full mix";
+  byId("workflow-status").textContent = workflows.message;
+  const connected = Boolean(current.connected);
+  const sending = Boolean(current.sending);
+  const key = JSON.stringify([
+    projectId,
+    sequence?.id,
+    workflows.items,
+    workflows.busy,
+    hasSelectionOnly ? selectedAudioCount : 0,
+    connected,
+    sending,
+  ]);
+  if (key === current.workflowKey) return;
+  current.workflowKey = key;
+  const list = byId("recipes");
+  list.textContent = "";
+  for (const item of workflows.items) {
+    const button = document.createElement("sp-button") as HTMLButtonElement;
+    button.setAttribute("variant", "primary");
+    button.textContent = "Start " + item.name;
+    button.disabled =
+      !connected ||
+      sending ||
+      workflows.busy ||
+      !sequence ||
+      Boolean(item.selectionOnly && !selectedAudioCount);
+    button.addEventListener("click", async () => {
+      if (
+        !timeline ||
+        !current.connected ||
+        current !== session ||
+        current.sending ||
+        workflows.busy
+      )
+        return;
+      current.sending = true;
+      renderSelection(current.selection);
+      renderWorkflows(current);
+      try {
+        await current.timeline.checkStart(timeline, Boolean(item.selectionOnly));
+        if (current !== session) return;
+        await post(current.key, "workflow", {
+          id: item.id,
+          projectId: timeline.projectId,
+          sequenceId: timeline.sequence.id,
+        });
+        if (current === session) message("Workflow started in PostKit.");
+      } catch (error) {
+        if (current === session) message(errorMessage(error, "Could not start workflow."));
+      } finally {
+        current.sending = false;
+        if (current === session) {
+          renderSelection(current.selection);
+          renderWorkflows(current);
+        }
+      }
+    });
+    list.appendChild(button);
+  }
+}
+
+async function receive(current: Session, request: ImportRequest | ExportRequest): Promise<void> {
   const { id } = request;
   const result: { id: string; error?: string } = { id };
   try {
-    await importOutputs(current.ppro, request, () => current === session);
-    if (current === session) {
-      message(
-        request.timeline
-          ? "Added to the timeline at the playhead."
-          : request.destination === "current-bin"
-            ? "Imported into the current bin."
-            : "Imported into the project root.",
-      );
+    if ("kind" in request) {
+      message("Rendering timeline audio…");
+      await exportTimelineAudio(current.ppro, request, () => current === session);
+      if (current === session) message("Timeline audio rendered.");
+    } else {
+      await importOutputs(current.ppro, request, () => current === session);
+      if (current === session) {
+        message(
+          request.timeline
+            ? "Added to the timeline at the playhead."
+            : request.destination === "current-bin"
+              ? "Imported into the current bin."
+              : "Imported into the project root.",
+        );
+      }
     }
   } catch (error) {
-    result.error = errorMessage(error, "Premiere could not import the files.");
+    result.error = errorMessage(error, "Premiere could not complete the request.");
     if (current === session) message(result.error);
   }
   // Retry only the acknowledgement if the connection dropped after import.
   try {
     await post(current.key, "result", result);
   } catch (error) {
-    if ((error as { status?: number } | null)?.status || current !== session) throw error;
-    await post(current.key, "result", result);
+    if (current !== session) return;
+    const status = (error as { status?: number } | null)?.status;
+    if (status === 401) throw error;
+    if (status) {
+      message(errorMessage(error, "PostKit could not record the result."));
+      return;
+    }
+    try {
+      await post(current.key, "result", result);
+    } catch (retryError) {
+      if (current !== session) return;
+      const retryStatus = (retryError as { status?: number } | null)?.status;
+      if (retryStatus === 401 || !retryStatus) throw retryError;
+      message(errorMessage(retryError, "PostKit could not record the result."));
+    }
   }
 }
 
 async function poll(current: Session): Promise<void> {
   let delay = 1500;
   try {
-    const project = projectInfo(await activeProject(current.ppro));
+    const active = await activeProject(current.ppro);
+    const project = projectInfo(active);
+    const supportsWorkflows = Boolean(current.ppro.EncoderManager?.getManager);
+    const sequence = supportsWorkflows ? await activeSequenceInfo(active) : null;
     if (current !== session) return;
-    const { request } = await post<{ request: ImportRequest | null }>(current.key, "poll", {
+    const {
+      request,
+      workflows,
+      handoffTools = legacyTools,
+    } = await post<{
+      request: ImportRequest | ExportRequest | null;
+      workflows?: PanelWorkflows;
+      handoffTools?: Tool[];
+    }>(current.key, "poll", {
       project,
       pluginVersion: versions.plugin,
       supportsTimeline: true,
+      ...(supportsWorkflows ? { supportsWorkflows, sequence } : {}),
     });
     if (current !== session) return;
     if (!current.connected || current.projectId !== project?.id) {
@@ -219,6 +362,15 @@ async function poll(current: Session): Promise<void> {
     } else if (project) {
       refresh("poll");
     }
+    if (tools.some((tool) => current.handoffTools.includes(tool) !== handoffTools.includes(tool))) {
+      current.handoffTools = handoffTools;
+      renderSelection(current.selection);
+    }
+    current.workflows = workflows;
+    current.timeline.bind(project, sequence);
+    renderWorkflows(current);
+    await refreshWorkflowSelection(current);
+    if (current !== session) return;
     byId("destination").textContent = project
       ? "Returns go to " + project.name + "."
       : "Open a project to receive files.";
@@ -231,7 +383,7 @@ async function poll(current: Session): Promise<void> {
     }
     if (request) {
       await receive(current, request);
-      delay = 100;
+      delay = "kind" in request ? 0 : 100;
     }
   } catch (error) {
     if (current !== session) return;
@@ -242,6 +394,7 @@ async function poll(current: Session): Promise<void> {
     }
     current.connected = false;
     renderSelection(current.selection);
+    renderWorkflows(current);
     byId("connection").textContent = "Reconnecting…";
     byId("dot").style.backgroundColor = "#efb14b";
     byId("destination").textContent = "";
@@ -264,13 +417,16 @@ function connect(key: string, saveKey: boolean): void {
       key,
       saveKey,
       revision: 0,
+      timeline: new TimelineSelection(ppro),
       selection: null,
+      handoffTools: legacyTools,
       unwatch: watchSelection(ppro, refresh),
     };
   } catch (error) {
     message(errorMessage(error, "Could not access Premiere Pro. Restart Premiere and try again."));
     return;
   }
+  show("workflows", false);
   show("pair", false);
   show("session", true);
   byId<HTMLInputElement>("key").value = "";

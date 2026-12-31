@@ -1,4 +1,5 @@
-export type ToolId = "hdr-to-sdr" | "vocal-separator" | "transcribe";
+export type ToolId =
+  "workflows" | "hdr-to-sdr" | "vocal-separator" | "transcribe" | "audio-cleanup";
 
 export type MediaKind = "video" | "audio";
 
@@ -335,7 +336,6 @@ export interface SeparationModelInfo {
   readonly fileName: string;
   readonly sizeBytes: number;
   readonly url: string;
-  readonly primaryStem: "vocals" | "instrumental";
   readonly installed: boolean;
   readonly filePath: string;
 }
@@ -376,6 +376,7 @@ export interface SeparateOptions {
   readonly mode: SeparationMode;
   readonly selectedStems?: readonly SeparationStemId[];
   readonly outputFormat: AudioOutputFormat;
+  readonly wavBitDepth?: 16 | 24 | 32;
   readonly device?: SeparationDeviceId;
   readonly remuxVideoInstrumental?: boolean;
   readonly remuxVideoDualTrack?: boolean;
@@ -386,7 +387,6 @@ export interface SeparateProgress {
   readonly percent: number;
   readonly message: string;
   readonly chunk?: number;
-  readonly totalChunks?: number;
 }
 
 export interface SeparateResult {
@@ -441,4 +441,133 @@ export interface AppUpdateState {
   readonly bytesDownloaded?: number;
   readonly totalBytes?: number;
   readonly error?: string;
+}
+
+// --- Audio Cleanup (DeepFilterNet3 & Sidon v0.1 q8_0 via CrispASR) ---
+
+export type CleanupModelId = "deepfilternet3" | "sidon-v0.1-q8_0";
+
+export type CleanupDeviceId = "auto" | "gpu" | "cpu";
+
+export interface CleanupDeviceOption {
+  readonly id: CleanupDeviceId;
+  readonly label: string;
+  readonly shortLabel: string;
+  readonly kind: "auto" | "gpu" | "cpu";
+  readonly available: boolean;
+  readonly reason?: string;
+}
+
+export interface CleanupModelInfo {
+  readonly id: CleanupModelId;
+  readonly label: string;
+  readonly description: string;
+  readonly bestFor: string;
+  readonly runtimeLabel: string;
+  readonly sampleRateLabel: string;
+  readonly cpuOnly: boolean;
+  readonly fileName: string;
+  readonly sizeBytes: number;
+  readonly url: string;
+  readonly installed: boolean;
+  readonly filePath: string;
+}
+
+export interface AudioCleanupStatus {
+  readonly ready: boolean;
+  readonly crispAsrBinaryReady: boolean;
+  readonly crispAsrBinarySource?: ToolchainSource;
+  readonly crispAsrBinaryPath?: string;
+  readonly autoInstallSupported: boolean;
+  readonly devices: CleanupDeviceOption[];
+  readonly defaultDevice: CleanupDeviceId;
+  readonly modelsDir: string;
+  readonly models: CleanupModelInfo[];
+  readonly error?: string;
+}
+
+export interface CleanupOptions {
+  readonly inputPath: string;
+  readonly outputDir: string;
+  readonly modelId: CleanupModelId;
+  readonly outputFormat: AudioOutputFormat;
+  readonly device?: CleanupDeviceId;
+  readonly attenuationDb?: number;
+}
+
+export interface CleanupProgress {
+  readonly stage: "decoding" | "cleaning" | "encoding";
+  readonly percent: number;
+  readonly message: string;
+}
+
+export interface CleanupResult {
+  readonly inputPath: string;
+  readonly outputPath: string;
+  readonly durationMs: number;
+  readonly modelId: CleanupModelId;
+  readonly executionProvider: string;
+  readonly deviceWarning?: string;
+}
+
+export interface CleanupBatchItemInput extends CleanupOptions {
+  readonly id: string;
+}
+
+export interface BatchCleanupOptions {
+  readonly items: readonly CleanupBatchItemInput[];
+}
+
+export type CleanupBatchItemResult =
+  | {
+      readonly id: string;
+      readonly status: "completed";
+      readonly result: CleanupResult;
+    }
+  | {
+      readonly id: string;
+      readonly status: "failed";
+      readonly message: string;
+    };
+
+export interface BatchCleanupResult {
+  readonly results: CleanupBatchItemResult[];
+  readonly completedCount: number;
+  readonly failedCount: number;
+  readonly durationMs: number;
+}
+
+// --- Storage (downloaded models & managed runtimes) ---
+
+export type StorageOwner = "transcribe" | "aligner" | "vocal-separator" | "audio-cleanup" | "other";
+
+export interface StoredModelEntry {
+  readonly filePath: string;
+  readonly fileName: string;
+  readonly label: string;
+  readonly owner: StorageOwner;
+  readonly ownerLabel: string;
+  readonly sizeBytes: number;
+  readonly known: boolean;
+  readonly isDirectory: boolean;
+}
+
+export interface StorageRuntimeEntry {
+  readonly id: "whisper" | "bsroformer" | "crispasr" | "fusealign";
+  readonly title: string;
+  readonly subtitle: string;
+  readonly installed: boolean;
+  readonly source?: ToolchainSource;
+  readonly binaryPath?: string;
+  readonly sizeBytes: number;
+  readonly modelCount: number;
+  readonly removable: boolean;
+}
+
+export interface StorageStatus {
+  readonly models: StoredModelEntry[];
+  readonly runtimes: StorageRuntimeEntry[];
+  readonly totalModelBytes: number;
+  readonly totalRuntimeBytes: number;
+  readonly totalBytes: number;
 }

@@ -1,4 +1,5 @@
 import type {
+  AudioClipTrackItem,
   ClipProjectItem,
   Constants,
   FolderItem,
@@ -15,7 +16,7 @@ const audio =
 const video =
   /\.(3g2|3gp|asf|avi|braw|crm|dv|f4v|flv|m2t|m2ts|m2v|m4v|mkv|mov|mp4|mpe|mpeg|mpg|mts|mxf|r3d|ts|vob|webm|wmv)$/i;
 
-export type Tool = "transcribe" | "vocal-separator" | "hdr-to-sdr";
+export type Tool = "transcribe" | "vocal-separator" | "hdr-to-sdr" | "audio-cleanup";
 export type SelectionSource = "Project" | "Timeline";
 
 export interface ProjectInfo {
@@ -84,6 +85,19 @@ async function timelineItems(project: Project): Promise<SelectedItems> {
     }
   }
   return items;
+}
+
+function mediaPath(path: string): string {
+  return /^[a-z]:/i.test(path) ? path.replace(/\\/g, "/").toLowerCase() : path;
+}
+
+function isLocalPath(path: unknown): path is string {
+  if (typeof path !== "string" || path.includes("\0")) return false;
+  if (path.split(/[\\/]/).includes("..")) return false;
+  if (/^[A-Za-z]:[\\/]/.test(path)) {
+    return !path.slice(2).includes(":");
+  }
+  return /^\/(?!\/)/.test(path);
 }
 
 function itemIds(items: SelectedItems): string {
@@ -157,17 +171,21 @@ export async function getSelection(
     } catch {
       // Bins, synthetic items and transitions may have no backing clip.
     }
-    if (!path || !(audio.test(path) || video.test(path))) {
+    if (!isLocalPath(path) || !(audio.test(path) || video.test(path))) {
       skipped++;
       continue;
     }
-    const key = /^[a-z]:/i.test(path) ? path.toLowerCase() : path;
+    const key = mediaPath(path);
     if (files.has(key)) continue; // Linked audio/video and repeated edits.
     const clipWithChannels = clip as ClipWithChannelCount | null;
-    const hasAudio =
-      audio.test(path) ||
-      !clipWithChannels?.getAudioChannelCount ||
-      ((await clipWithChannels.getAudioChannelCount()) ?? 0) > 0;
+    let hasAudio = audio.test(path) || !clipWithChannels?.getAudioChannelCount;
+    if (!hasAudio) {
+      try {
+        hasAudio = ((await clipWithChannels?.getAudioChannelCount?.()) ?? 0) > 0;
+      } catch {
+        // Keep the video available even when Premiere cannot read its audio metadata.
+      }
+    }
     files.set(key, { path, hasAudio, hasVideo: video.test(path) });
     if (files.size > 100) throw new Error("Select up to 100 source files at a time.");
   }
@@ -217,10 +235,6 @@ export function watchSelection(
   return () => {
     for (const unsubscribe of remove) unsubscribe();
   };
-}
-
-function mediaPath(path: string): string {
-  return /^[a-z]:/i.test(path) ? path.replace(/\\/g, "/").toLowerCase() : path;
 }
 
 async function prepareTimeline(project: Project, bin: FolderItem) {
@@ -301,10 +315,12 @@ export async function importOutputs(
   connected: () => boolean,
 ): Promise<void> {
   const { filePaths, projectId } = request;
-  const validPath = (path: unknown): path is string =>
-    typeof path === "string" &&
-    /^(?:[a-z]:[\\/]|\/(?!\/))[^:\0]+\.(wav|flac|mp3|mkv|mov|mp4|srt)$/i.test(path);
-  if (!Array.isArray(filePaths) || !filePaths.length || !filePaths.every(validPath)) {
+  const outputFile = /\.(wav|flac|mp3|mkv|mov|mp4|srt)$/i;
+  if (
+    !Array.isArray(filePaths) ||
+    !filePaths.length ||
+    !filePaths.every((path) => isLocalPath(path) && outputFile.test(path))
+  ) {
     throw new Error("PostKit returned an unsupported file or location.");
   }
 
@@ -337,4 +353,298 @@ export async function importOutputs(
       { cause: error },
     );
   }
+}
+
+export interface ExportRequest {
+  kind: "export";
+  id: string;
+  projectId: string;
+  sequenceId: string;
+  outputPath: string;
+  presetPath: string;
+  scope?: "timeline" | "selected";
+}
+
+interface SelectedAudioClip {
+  trackIndex: number;
+  start: TickTime;
+  end: TickTime;
+}
+
+export async function getSelectedAudioClips(
+  ppro: premierepro,
+  sequence: Sequence | null | undefined,
+): Promise<{ totalSelected: number; audible: SelectedAudioClip[] }> {
+  if (!sequence?.getAudioTrack) return { totalSelected: 0, audible: [] };
+  const trackCount = await sequence.getAudioTrackCount();
+  let totalSelected = 0;
+  const audible: SelectedAudioClip[] = [];
+  if (!trackCount) return { totalSelected, audible };
+
+  // The panel polls this count. Limit host calls to selected items on large edits.
+  const first = await sequence.getAudioTrack(0);
+  if (first.getMediaType && sequence.getSelection) {
+    const selection = await sequence.getSelection();
+    const items = selection ? await selection.getTrackItems() : [];
+    if (!items.length) return { totalSelected, audible };
+    const audioType = (await first.getMediaType()).toString();
+    const muted = new Map<number, boolean>();
+    for (const item of items) {
+      if (
+        (await item.getType()) !== ppro.Constants.TrackItemType.CLIP ||
+        (await item.getMediaType()).toString() !== audioType
+      )
+        continue;
+      totalSelected++;
+      const trackIndex = await item.getTrackIndex();
+      if (!muted.has(trackIndex)) {
+        const track = trackIndex === 0 ? first : await sequence.getAudioTrack(trackIndex);
+        muted.set(trackIndex, await track.isMuted());
+      }
+      if (muted.get(trackIndex) || (await item.isDisabled())) continue;
+      const [start, end] = await Promise.all([item.getStartTime(), item.getEndTime()]);
+      audible.push({ trackIndex, start, end });
+    }
+    return { totalSelected, audible };
+  }
+
+  // Older hosts can only report selection on each track item.
+  for (let t = 0; t < trackCount; t++) {
+    const track = await sequence.getAudioTrack(t);
+    const muted = await track.isMuted();
+    const items = await track.getTrackItems(ppro.Constants.TrackItemType.CLIP, false);
+    for (const item of items) {
+      if (!(await item.getIsSelected())) continue;
+      totalSelected++;
+      if (muted || (await item.isDisabled())) continue;
+      const start = await item.getStartTime();
+      const end = await item.getEndTime();
+      audible.push({ trackIndex: t, start, end });
+    }
+  }
+  return { totalSelected, audible };
+}
+
+function spanKey(start: TickTime, end: TickTime): string {
+  return `${start.ticks || start.seconds}:${end.ticks || end.seconds}`;
+}
+
+async function exportSelectedAudio(
+  ppro: premierepro,
+  project: Project,
+  sequence: Sequence,
+  outputPath: string,
+  presetPath: string,
+  connected: () => boolean,
+): Promise<boolean> {
+  const { totalSelected, audible } = await getSelectedAudioClips(ppro, sequence);
+  if (!totalSelected) throw new Error("Select audio clips on the timeline first.");
+  if (!audible.length) throw new Error("Unmute and enable at least one selected audio clip.");
+
+  let minStart = audible[0]!.start;
+  let maxEnd = audible[0]!.end;
+  const selected = new Map<number, Set<string>>();
+  for (const clip of audible) {
+    const spans = selected.get(clip.trackIndex) ?? new Set<string>();
+    spans.add(spanKey(clip.start, clip.end));
+    selected.set(clip.trackIndex, spans);
+    if (clip.start.seconds < minStart.seconds) minStart = clip.start;
+    if (clip.end.seconds > maxEnd.seconds) maxEnd = clip.end;
+  }
+  if (maxEnd.seconds <= minStart.seconds) {
+    throw new Error("Select non-empty audio clips on the timeline.");
+  }
+
+  const beforeIds = new Set((await project.getSequences()).map((s) => s.guid.toString()));
+  const projectId = projectInfo(project).id;
+  const active = await activeProject(ppro);
+  if (
+    projectInfo(active)?.id !== projectId ||
+    (await activeSequenceInfo(active))?.id !== sequence.guid.toString() ||
+    !connected()
+  ) {
+    throw new Error("The connection, project, or sequence changed.");
+  }
+  let clonedOk = false;
+  project.lockedAccess(() => {
+    clonedOk = project.executeTransaction((compound) => {
+      if (!compound.addAction(sequence.createCloneAction())) {
+        throw new Error("Premiere rejected cloning the sequence for export.");
+      }
+    }, "PostKit temporary audio export");
+  });
+  if (!clonedOk) throw new Error("Premiere could not prepare a temporary sequence for export.");
+
+  const created = (await project.getSequences()).filter((s) => !beforeIds.has(s.guid.toString()));
+  if (created.length !== 1) {
+    throw new Error(
+      "Could not uniquely identify the temporary sequence clone for export; no sequences were deleted.",
+    );
+  }
+  const clone = created[0]!;
+
+  try {
+    const trackCount = await clone.getAudioTrackCount();
+    const toDisable: AudioClipTrackItem[] = [];
+    let matched = 0;
+    for (let t = 0; t < trackCount; t++) {
+      const track = await clone.getAudioTrack(t);
+      const selectedOnTrack = selected.get(t);
+      if (!selectedOnTrack) {
+        if (!(await track.isMuted()) && !(await track.setMute(true))) {
+          throw new Error("Premiere could not mute an unselected audio track.");
+        }
+        continue;
+      }
+      if (await track.isMuted()) continue;
+      const items = await track.getTrackItems(ppro.Constants.TrackItemType.CLIP, false);
+      for (const item of items) {
+        if (await item.isDisabled()) continue;
+        const start = await item.getStartTime();
+        const end = await item.getEndTime();
+        if (selectedOnTrack.delete(spanKey(start, end))) matched++;
+        else toDisable.push(item);
+      }
+    }
+    if (matched !== audible.length) {
+      throw new Error("The selected audio changed. Check the timeline and run again.");
+    }
+    if (toDisable.length) {
+      let disabledOk = false;
+      project.lockedAccess(() => {
+        disabledOk = project.executeTransaction((compound) => {
+          for (const item of toDisable) {
+            if (!compound.addAction(item.createSetDisabledAction(true))) {
+              throw new Error("Premiere rejected disabling an unselected audio clip.");
+            }
+          }
+        }, "PostKit isolate selected audio");
+      });
+      if (!disabledOk) {
+        throw new Error("Premiere could not isolate the selected audio clips.");
+      }
+    }
+
+    const [oldIn, oldOut] = await Promise.all([clone.getInPoint?.(), clone.getOutPoint?.()]);
+    const setOutFirst =
+      oldOut != null &&
+      minStart.seconds > oldOut.seconds &&
+      (oldIn == null || maxEnd.seconds >= oldIn.seconds);
+    let rangeOk = false;
+    project.lockedAccess(() => {
+      rangeOk = project.executeTransaction((compound) => {
+        const setIn = () => {
+          if (!compound.addAction(clone.createSetInPointAction(minStart))) {
+            throw new Error("Premiere rejected setting the export in point.");
+          }
+        };
+        const setOut = () => {
+          if (!compound.addAction(clone.createSetOutPointAction(maxEnd))) {
+            throw new Error("Premiere rejected setting the export out point.");
+          }
+        };
+        if (setOutFirst) {
+          setOut();
+          setIn();
+        } else {
+          setIn();
+          setOut();
+        }
+      }, "PostKit set export range");
+    });
+    if (!rangeOk) throw new Error("Premiere could not set the selected clip range.");
+
+    if (projectInfo(await activeProject(ppro))?.id !== projectId || !connected()) {
+      throw new Error("The connection or project changed.");
+    }
+
+    return await ppro.EncoderManager.getManager().exportSequence(
+      clone,
+      ppro.Constants.ExportType.IMMEDIATELY,
+      outputPath,
+      presetPath,
+      false,
+    );
+  } finally {
+    const current = await activeSequenceInfo(project);
+    let canDelete = current !== null && current.id !== clone.guid.toString();
+    if (current?.id === clone.guid.toString() && project.setActiveSequence) {
+      try {
+        canDelete = Boolean(await project.setActiveSequence(sequence));
+      } catch {
+        canDelete = false;
+      }
+    }
+    if (canDelete) {
+      try {
+        await project.deleteSequence(clone);
+      } catch {
+        // Avoid masking the original error during cleanup.
+      }
+    }
+  }
+}
+
+export async function activeSequenceInfo(project: Project | null): Promise<ProjectInfo | null> {
+  try {
+    const sequence = await project?.getActiveSequence();
+    return sequence ? { id: sequence.guid.toString(), name: sequence.name } : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function exportTimelineAudio(
+  ppro: premierepro,
+  request: ExportRequest,
+  connected: () => boolean,
+): Promise<void> {
+  const { outputPath, presetPath, projectId, sequenceId, scope } = request;
+  if (scope !== undefined && scope !== "timeline" && scope !== "selected") {
+    throw new Error("Invalid export scope.");
+  }
+  if (
+    !isLocalPath(outputPath) ||
+    !/[\\/]postkit-workflow-[\w-]+[\\/]timeline\.wav$/i.test(outputPath) ||
+    !isLocalPath(presetPath) ||
+    !/\.epr$/i.test(presetPath)
+  ) {
+    throw new Error("Invalid PostKit temporary WAV or preset path.");
+  }
+  const project = await activeProject(ppro);
+  const sequence = await project?.getActiveSequence();
+  if (
+    !project ||
+    !sequence ||
+    projectInfo(project).id !== projectId ||
+    sequence.guid.toString() !== sequenceId
+  ) {
+    throw new Error("The project or sequence changed. Check the timeline and run again.");
+  }
+  if (!(await sequence.getAudioTrackCount()) || (await sequence.getEndTime()).seconds <= 0) {
+    throw new Error("Open a non-empty sequence with audio tracks.");
+  }
+  const extension = await ppro.EncoderManager.getExportFileExtension(sequence, presetPath);
+  if (!/^\.?wav$/i.test(extension)) throw new Error("Choose a Waveform Audio preset in PostKit.");
+  const active = await activeProject(ppro);
+  if (
+    projectInfo(active)?.id !== projectId ||
+    (await activeSequenceInfo(active))?.id !== sequenceId ||
+    !connected()
+  ) {
+    throw new Error("The connection, project, or sequence changed.");
+  }
+  // Selected-layer combine isolates the selected audio clips on a temporary sequence clone
+  // from first to last so cuts, fades and effects stay intact without touching the user's edit.
+  const ok =
+    scope === "selected"
+      ? await exportSelectedAudio(ppro, project, sequence, outputPath, presetPath, connected)
+      : await ppro.EncoderManager.getManager().exportSequence(
+          sequence,
+          ppro.Constants.ExportType.IMMEDIATELY,
+          outputPath,
+          presetPath,
+          true,
+        );
+  if (!ok) throw new Error("Premiere cancelled or failed the audio export. Check the WAV preset.");
 }

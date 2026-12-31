@@ -176,6 +176,16 @@ export function createAppUpdaterController(options: AppUpdaterControllerOptions)
         },
       });
 
+      if (hasActiveJobs()) {
+        clearApplyTimeout();
+        publish({
+          phase: "error",
+          message: undefined,
+          error: "Finish or cancel active jobs before restarting to install the update.",
+        });
+        return;
+      }
+
       publish({
         phase: "installing",
         message: "Installing update and restarting...",
@@ -219,14 +229,14 @@ export function createAppUpdaterController(options: AppUpdaterControllerOptions)
   async function downloadAndInstall(): Promise<AppUpdateState> {
     const current = ensureInitialized();
     if (!current.configured) return current;
+    if (downloadInFlight || current.phase === "downloading" || current.phase === "installing") {
+      return current;
+    }
     if (hasActiveJobs()) {
       return publish({
         phase: "error",
         error: "Finish or cancel active conversions before updating.",
       });
-    }
-    if (downloadInFlight || current.phase === "downloading" || current.phase === "installing") {
-      return current;
     }
 
     downloadInFlight = true;

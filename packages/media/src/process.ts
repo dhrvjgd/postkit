@@ -8,6 +8,7 @@ export interface ProcessHandle {
   readonly stderr: NodeJS.ReadableStream | null;
   readonly exited: Promise<number | null>;
   exitCode(): number | null;
+  signalCode(): NodeJS.Signals | null;
   kill(signal?: NodeJS.Signals): void;
 }
 
@@ -15,6 +16,7 @@ export interface SpawnProcessOptions {
   readonly stdout?: "pipe" | "ignore";
   readonly stderr?: "pipe" | "ignore";
   readonly signal?: AbortSignal;
+  readonly timeoutMs?: number;
   readonly env?: NodeJS.ProcessEnv;
 }
 
@@ -22,7 +24,10 @@ export interface ProcessResult {
   readonly stdout: string;
   readonly stderr: string;
   readonly exitCode: number | null;
+  readonly signal: NodeJS.Signals | null;
 }
+
+const DEFAULT_MAX_STREAM_BYTES = 4 * 1024 * 1024;
 
 /**
  * Resolves an executable name against `PATH` (including `PATHEXT` on Windows).
@@ -77,13 +82,63 @@ export function which(command: string): string | null {
   return null;
 }
 
-export function killProcess(child: ChildProcess): void {
+function terminateProcessTree(child: ChildProcess, signal: NodeJS.Signals = "SIGKILL"): void {
   if (child.exitCode !== null || child.signalCode !== null) return;
+  const pid = child.pid;
   if (process.platform === "win32") {
-    child.kill();
-  } else {
-    child.kill("SIGKILL");
+    if (pid) {
+      try {
+        const killer = spawn("taskkill", ["/pid", String(pid), "/T", "/F"], {
+          stdio: "ignore",
+          windowsHide: true,
+        });
+        killer.once("error", () => {
+          try {
+            child.kill(signal);
+          } catch {
+            // Process may already have exited.
+          }
+        });
+        killer.once("close", (code) => {
+          if (code !== 0 && child.exitCode === null && child.signalCode === null) {
+            try {
+              child.kill(signal);
+            } catch {
+              // Process may already have exited.
+            }
+          }
+        });
+        killer.unref();
+        return;
+      } catch {
+        // Fall through to direct child kill.
+      }
+    }
+    try {
+      child.kill(signal);
+    } catch {
+      // Process may already have exited.
+    }
+    return;
   }
+
+  if (pid) {
+    try {
+      process.kill(-pid, signal);
+      return;
+    } catch {
+      // Process group may already have exited or child is not a group leader.
+    }
+  }
+  try {
+    child.kill(signal);
+  } catch {
+    // Process may already have exited.
+  }
+}
+
+export function killProcess(child: ChildProcess): void {
+  terminateProcessTree(child, "SIGKILL");
 }
 
 export function spawnProcess(
@@ -91,15 +146,18 @@ export function spawnProcess(
   args: readonly string[],
   options: SpawnProcessOptions = {},
 ): ProcessHandle {
+  options.signal?.throwIfAborted();
   const spawnOptions: SpawnOptions = {
     stdio: ["ignore", options.stdout ?? "pipe", options.stderr ?? "pipe"],
     windowsHide: true,
+    detached: process.platform !== "win32",
     ...(options.env ? { env: options.env } : {}),
   };
 
   const child = spawn(command, [...args], spawnOptions);
 
   let settled = false;
+  let exitSignal: NodeJS.Signals | null = null;
   const exited = new Promise<number | null>((resolve, reject) => {
     child.once("error", (error) => {
       if (settled) return;
@@ -109,6 +167,7 @@ export function spawnProcess(
     child.once("close", (code, signal) => {
       if (settled) return;
       settled = true;
+      exitSignal = signal;
       resolve(code ?? (signal ? 1 : 0));
     });
   });
@@ -117,12 +176,7 @@ export function spawnProcess(
   void exited.catch(() => {});
 
   const kill = (signal?: NodeJS.Signals) => {
-    if (child.exitCode !== null || child.signalCode !== null) return;
-    if (process.platform === "win32") {
-      child.kill(signal);
-    } else {
-      child.kill(signal ?? "SIGKILL");
-    }
+    terminateProcessTree(child, signal ?? "SIGKILL");
   };
 
   if (options.signal) {
@@ -136,28 +190,82 @@ export function spawnProcess(
     }
   }
 
+  if (
+    typeof options.timeoutMs === "number" &&
+    Number.isFinite(options.timeoutMs) &&
+    options.timeoutMs > 0
+  ) {
+    const timer = setTimeout(() => kill("SIGKILL"), options.timeoutMs);
+    timer.unref?.();
+    void exited.finally(() => clearTimeout(timer)).catch(() => {});
+  }
+
   return {
     child,
     stdout: child.stdout,
     stderr: child.stderr,
     exited,
     exitCode: () => child.exitCode,
+    signalCode: () => child.signalCode ?? exitSignal,
     kill,
   };
 }
 
-export function readStreamToString(stream: NodeJS.ReadableStream | null): Promise<string> {
+export function readStreamToString(
+  stream: NodeJS.ReadableStream | null,
+  maxBytes = DEFAULT_MAX_STREAM_BYTES,
+): Promise<string> {
   if (!stream) return Promise.resolve("");
+  const cap =
+    Number.isFinite(maxBytes) && maxBytes > 0 ? Math.floor(maxBytes) : DEFAULT_MAX_STREAM_BYTES;
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
+    let head = 0;
+    let totalBytes = 0;
+    let truncated = false;
     let settled = false;
     const finish = () => {
       if (settled) return;
       settled = true;
-      resolve(Buffer.concat(chunks).toString("utf8"));
+      const combined = Buffer.concat(head > 0 ? chunks.slice(head) : chunks);
+      let start = 0;
+      if (truncated) {
+        // Skip any partial UTF-8 continuation bytes left at the cut point.
+        while (start < combined.length && (combined[start]! & 0xc0) === 0x80) {
+          start++;
+        }
+      }
+      resolve(combined.toString("utf8", start));
     };
     stream.on("data", (chunk: Buffer | string) => {
-      chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
+      const buf = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
+      if (buf.length === 0) return;
+      if (buf.length >= cap) {
+        chunks.length = 0;
+        head = 0;
+        chunks.push(buf.subarray(buf.length - cap));
+        totalBytes = cap;
+        truncated = true;
+        return;
+      }
+      chunks.push(buf);
+      totalBytes += buf.length;
+      while (totalBytes > cap && head < chunks.length) {
+        const first = chunks[head]!;
+        const overflow = totalBytes - cap;
+        if (overflow >= first.length) {
+          totalBytes -= first.length;
+          head++;
+        } else {
+          chunks[head] = first.subarray(overflow);
+          totalBytes -= overflow;
+        }
+        truncated = true;
+      }
+      if (head > 32 && head * 2 >= chunks.length) {
+        chunks.splice(0, head);
+        head = 0;
+      }
     });
     stream.once("end", finish);
     stream.once("close", finish);
@@ -176,6 +284,7 @@ export async function runProcess(
     readonly captureStdout?: boolean;
     readonly captureStderr?: boolean;
     readonly signal?: AbortSignal;
+    readonly timeoutMs?: number;
     readonly env?: NodeJS.ProcessEnv;
   } = {},
 ): Promise<ProcessResult> {
@@ -183,6 +292,7 @@ export async function runProcess(
     stdout: options.captureStdout === false ? "ignore" : "pipe",
     stderr: options.captureStderr === false ? "ignore" : "pipe",
     signal: options.signal,
+    timeoutMs: options.timeoutMs,
     env: options.env,
   });
 
@@ -191,18 +301,19 @@ export async function runProcess(
     readStreamToString(proc.stderr),
     proc.exited,
   ]);
-  return { stdout, stderr, exitCode };
+  return { stdout, stderr, exitCode, signal: proc.signalCode() };
 }
 
 export async function runProcessExitCode(
   command: string,
   args: readonly string[],
-  options: { readonly signal?: AbortSignal } = {},
+  options: { readonly signal?: AbortSignal; readonly timeoutMs?: number } = {},
 ): Promise<number | null> {
   const proc = spawnProcess(command, args, {
     stdout: "ignore",
     stderr: "ignore",
     signal: options.signal,
+    timeoutMs: options.timeoutMs,
   });
   return proc.exited;
 }

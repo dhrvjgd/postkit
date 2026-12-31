@@ -11,11 +11,14 @@ export function dirNameOf(filePath: string): string {
   const normalized = filePath.replace(/\\/g, "/");
   const lastSlash = normalized.lastIndexOf("/");
   if (lastSlash === 0) return filePath.slice(0, 1);
-  if (lastSlash > 0) return filePath.slice(0, lastSlash);
+  if (lastSlash > 0) {
+    const dir = filePath.slice(0, lastSlash);
+    return /^[A-Za-z]:$/.test(dir) ? `${dir}\\` : dir;
+  }
   return "";
 }
 
-export function stemOf(filePath: string): string {
+function stemOf(filePath: string): string {
   const normalized = filePath.replace(/\\/g, "/");
   const lastSlash = normalized.lastIndexOf("/");
   const fileName = lastSlash >= 0 ? filePath.slice(lastSlash + 1) : filePath;
@@ -33,6 +36,11 @@ export function formatBytes(bytes: number): string {
     idx++;
   }
   return `${val.toFixed(idx === 0 ? 0 : 1)} ${units[idx]}`;
+}
+
+export function formatModelLabel(label: string, sizeBytes: number): string {
+  const size = formatBytes(sizeBytes);
+  return label.endsWith(")") ? `${label.slice(0, -1)}, ${size})` : `${label} (${size})`;
 }
 
 export function formatDuration(seconds: number): string {

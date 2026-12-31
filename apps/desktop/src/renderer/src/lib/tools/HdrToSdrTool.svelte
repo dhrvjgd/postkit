@@ -1,17 +1,18 @@
 <script lang="ts">
   import {
     Add01Icon,
+    AiMicIcon,
     AlertCircleIcon,
-    AudioWave01Icon,
     Cancel01Icon,
     CheckmarkCircle02Icon,
     Download01Icon,
     Exchange01Icon,
     Folder01Icon,
+    Hdr01Icon,
     InformationCircleIcon,
-    Mic01Icon,
+    KeyframesMultipleRemoveIcon,
     PlayIcon,
-    ReplaceAllIcon,
+    SpeachToTextIcon,
   } from "@hugeicons/core-free-icons";
   import { HugeiconsIcon } from "@hugeicons/svelte";
   import type {
@@ -35,6 +36,7 @@
   import { onMount } from "svelte";
   import { toast } from "svelte-sonner";
 
+  import Hint from "#lib/components/Hint.svelte";
   import PremiereButton from "#lib/components/PremiereButton.svelte";
   import { Attachment } from "#lib/components/ui/attachment/index.js";
   import { Button } from "#lib/components/ui/button/index.js";
@@ -53,6 +55,9 @@
   import { autoSendToPremiere } from "#lib/premiere.svelte.js";
   import { desktopRpc, isDesktopRuntime, onRpcMessage } from "#lib/rpc.js";
 
+  import { type BatchItem, createBatchQueue } from "./batch-queue.js";
+  import { planConversionOutputs } from "./hdr-outputs.js";
+
   interface ItemConfig {
     format: OutputFormat;
     codec: VideoCodec;
@@ -61,16 +66,10 @@
     encoderPreference: EncoderPreference;
   }
 
-  interface QueueItem extends ItemConfig {
-    id: string;
+  interface QueueItem extends ItemConfig, BatchItem<ConvertProgress, ConvertResult> {
     media: MediaInfo;
-    premiereProject?: PremiereProject;
     outputDir: string | null;
     outputPath: string;
-    status: "queued" | "running" | "completed" | "failed" | "cancelled";
-    progress: ConvertProgress | null;
-    result: ConvertResult | null;
-    error: string | null;
   }
 
   interface Props {
@@ -131,25 +130,25 @@
     "4": "4 (Parallel)",
   };
 
-  let queue = $state<QueueItem[]>([]);
+  const batch = $state(createBatchQueue<QueueItem>(autoSendToPremiere));
+  const queue = $derived(batch.items);
   let selectedItemId = $state<string | null>(null);
   let collapsedInfoIds = $state<Record<string, boolean>>({});
   let expandedInfoIds = $state<Record<string, boolean>>({});
   let concurrency = $state("2");
 
   let probing = $state(false);
-  let activeJobId = $state<string | null>(null);
-  let cancelling = $state(false);
   let batchResult = $state<BatchConvertResult | null>(null);
   let errorMessage = $state<string | null>(null);
   let audioHandoffPaths = $state<string[]>([]);
   let audioHandoffProject = $state<PremiereProject>();
 
   $effect(() => {
-    onActiveJobChange(Boolean(activeJobId));
+    onActiveJobChange(batch.busy);
   });
 
   const isBatch = $derived(queue.length > 1);
+  const canConvert = $derived(!batch.busy && batch.action !== "repeat");
   const selectedItem = $derived.by(() => {
     return queue.find((item) => item.id === selectedItemId) ?? queue[0] ?? null;
   });
@@ -232,11 +231,16 @@
   }
 
   function updateSelectedItem(patch: Partial<QueueItem>) {
-    if (!selectedItem || activeJobId) return;
-    queue = queue.map((item) => {
+    if (!selectedItem || batch.busy) return;
+    batch.items = queue.map((item) => {
       if (item.id !== selectedItem.id) return item;
       const merged: QueueItem = { ...item, ...patch };
-      if (patch.format && patch.format !== item.format && !patch.outputPath) {
+      if (
+        patch.format &&
+        patch.format !== item.format &&
+        !patch.outputPath &&
+        item.outputPath.trim()
+      ) {
         merged.outputPath = replaceExtension(item.outputPath, patch.format);
       }
       return normalizeItemConfig(merged);
@@ -244,10 +248,10 @@
   }
 
   function applySelectedToAll() {
-    if (!selectedItem || activeJobId || queue.length < 2) return;
+    if (!selectedItem || batch.busy || queue.length < 2) return;
     const source = selectedItem;
-    queue = queue.map((item) => {
-      if (item.id === source.id) return item;
+    batch.items = queue.map((item) => {
+      if (item.id === source.id || item.status === "completed") return item;
       return normalizeItemConfig({
         ...item,
         format: source.format,
@@ -261,34 +265,23 @@
     });
   }
 
-  function buildBatchInputs(): BatchItemInput[] {
-    const usedOutputs = new Set<string>();
-    return queue.map((item) => {
-      let candidate =
-        item.outputPath.trim() ||
-        buildOutputPath(item.media.filePath, "_sdr", item.format, item.outputDir);
-      if (usedOutputs.has(normalizePathKey(candidate))) {
-        let idx = 2;
-        const normalized = candidate.replace(/\\/g, "/");
-        const slash = normalized.lastIndexOf("/");
-        const dot = normalized.lastIndexOf(".");
-        const stem = dot > slash ? candidate.slice(0, dot) : candidate;
-        const ext = dot > slash ? candidate.slice(dot) : `.${item.format}`;
-        while (usedOutputs.has(normalizePathKey(`${stem}_${idx}${ext}`))) idx++;
-        candidate = `${stem}_${idx}${ext}`;
-      }
-      usedOutputs.add(normalizePathKey(candidate));
-      return {
+  function buildBatchInputs(items: readonly QueueItem[]): BatchItemInput[] {
+    return planConversionOutputs(
+      items.map((item) => ({
         id: item.id,
         inputPath: item.media.filePath,
-        outputPath: candidate,
+        outputPath:
+          item.outputPath.trim() ||
+          buildOutputPath(item.media.filePath, "_sdr", item.format, item.outputDir),
         format: item.format,
         codec: item.codec,
         toneMap: item.toneMap,
         quality: item.quality,
         encoderPreference: item.encoderPreference,
-      };
-    });
+      })),
+      queue.flatMap((item) => (item.result ? [item.result.outputPath] : [])),
+      normalizePathKey,
+    );
   }
 
   function formatAspectRatio(width: number, height: number): string | null {
@@ -400,10 +393,9 @@
           encoderPreference: "auto",
         };
 
-    const existingPaths =
-      replaceAll && !project
-        ? new Set<string>()
-        : new Set(queue.map((q) => normalizePathKey(q.media.filePath)));
+    const existingPaths = replaceAll
+      ? new Set<string>()
+      : new Set(queue.map((q) => normalizePathKey(q.media.filePath)));
     const additions: QueueItem[] = [];
 
     for (const info of infos) {
@@ -430,14 +422,13 @@
     batchResult = null;
     errorMessage = null;
     if (replaceAll) {
-      queue = additions;
+      batch.items = additions;
       selectedItemId = additions[0]?.id ?? null;
       collapsedInfoIds = {};
       expandedInfoIds = {};
     } else {
-      // A cancelled batch can still contain successful conversions.
-      queue = [...queue.filter((item) => item.status !== "completed"), ...additions];
-      if (!queue.some((item) => item.id === selectedItemId)) selectedItemId = queue[0]!.id;
+      batch.items = [...queue, ...additions];
+      if (selectedItem?.status === "completed") selectedItemId = additions[0]!.id;
     }
     return additions.length;
   }
@@ -487,7 +478,7 @@
     filePaths: string[],
     project?: PremiereProject,
   ): Promise<number> {
-    if (!isDesktopRuntime || !toolchainReady || probing || activeJobId || isUpdating) return 0;
+    if (!isDesktopRuntime || !toolchainReady || probing || batch.busy || isUpdating) return 0;
     if (filePaths.length === 0) return 0;
 
     errorMessage = null;
@@ -495,7 +486,7 @@
     probing = true;
     try {
       const probed = await desktopRpc.probeMediaFiles({ filePaths });
-      return handleProbeResults(probed, Boolean(batchResult), project);
+      return handleProbeResults(probed, batch.action === "repeat", project);
     } catch (err) {
       errorMessage = err instanceof Error ? err.message : String(err);
       return 0;
@@ -505,7 +496,7 @@
   }
 
   async function handlePickInputs(replaceAll = false) {
-    if (!isDesktopRuntime || !toolchainReady || probing || activeJobId || isUpdating) return;
+    if (!isDesktopRuntime || !toolchainReady || probing || batch.busy || isUpdating) return;
     errorMessage = null;
     audioHandoffPaths = [];
     probing = true;
@@ -520,7 +511,7 @@
   }
 
   async function handlePickOutputFolder() {
-    if (!isDesktopRuntime || !selectedItem || activeJobId) return;
+    if (!isDesktopRuntime || !selectedItem || batch.busy) return;
     try {
       const rawParent = selectedItem.media.filePath.replace(/[\\/][^\\/]+$/, "");
       const startFrom =
@@ -542,14 +533,21 @@
     }
   }
 
+  function selectUnfinishedItem() {
+    if (selectedItem?.status === "completed") {
+      selectedItemId = queue.find((item) => item.status !== "completed")?.id ?? selectedItem.id;
+    }
+  }
+
   function removeItem(id: string) {
-    if (activeJobId) return;
-    queue = queue.filter((item) => item.id !== id);
+    if (batch.busy) return;
+    batch.items = queue.filter((item) => item.id !== id);
     const { [id]: _, ...remainingCollapsed } = collapsedInfoIds;
     collapsedInfoIds = remainingCollapsed;
     const { [id]: __, ...remainingExpanded } = expandedInfoIds;
     expandedInfoIds = remainingExpanded;
     if (selectedItemId === id) selectedItemId = queue[0]?.id ?? null;
+    selectUnfinishedItem();
     if (queue.length === 0) batchResult = null;
   }
 
@@ -562,58 +560,41 @@
   }
 
   async function handleConvert() {
-    if (!isDesktopRuntime || queue.length === 0 || probing || activeJobId || isUpdating) return;
+    if (
+      !isDesktopRuntime ||
+      !toolchainReady ||
+      queue.length === 0 ||
+      probing ||
+      !canConvert ||
+      isUpdating
+    )
+      return;
     errorMessage = null;
     batchResult = null;
 
-    if (toolchain && !toolchain.ready) {
-      await onInstallToolchain();
-      if (!toolchain?.ready) return;
-    }
-
-    queue = queue.map((item) => ({
-      ...item,
-      status: "queued",
-      progress: null,
-      result: null,
-      error: null,
-    }));
-
     try {
-      const { jobId } = await desktopRpc.startBatchConversion({
-        items: buildBatchInputs(),
-        concurrency: Number(concurrency) || 2,
-      });
-      activeJobId = jobId;
+      await batch.start((pending) =>
+        desktopRpc.startBatchConversion({
+          items: buildBatchInputs(pending),
+          concurrency: Number(concurrency) || 2,
+        }),
+      );
     } catch (err) {
       errorMessage = err instanceof Error ? err.message : String(err);
     }
   }
 
   async function handleCancel() {
-    if (!isDesktopRuntime || !activeJobId || cancelling) return;
-    cancelling = true;
-    const jobId = activeJobId;
     try {
-      await desktopRpc.cancelConversion({ jobId });
-      if (activeJobId === jobId) {
-        activeJobId = null;
-        queue = queue.map((item) =>
-          item.status === "queued" || item.status === "running"
-            ? { ...item, status: "cancelled", progress: null }
-            : item,
-        );
-      }
+      await batch.cancel(desktopRpc.cancelConversion);
     } catch (err) {
       errorMessage = err instanceof Error ? err.message : String(err);
-    } finally {
-      cancelling = false;
     }
   }
 
   function handleReset() {
-    if (activeJobId) return;
-    queue = [];
+    if (batch.busy) return;
+    batch.items = [];
     selectedItemId = null;
     collapsedInfoIds = {};
     expandedInfoIds = {};
@@ -622,40 +603,22 @@
     audioHandoffPaths = [];
   }
 
-  function updateItem(id: string, patch: Partial<QueueItem>) {
-    queue = queue.map((item) => (item.id === id ? { ...item, ...patch } : item));
-  }
-
   onMount(() => {
     const unsubs = [
-      onRpcMessage("batchItemStart", ({ jobId, itemId }) => {
-        if (jobId === activeJobId) {
-          updateItem(itemId, { status: "running", progress: null, error: null });
-        }
-      }),
-      onRpcMessage("batchItemProgress", ({ jobId, itemId, ...progress }) => {
-        if (jobId === activeJobId) {
-          updateItem(itemId, { status: "running", progress });
-        }
-      }),
-      onRpcMessage("batchItemComplete", ({ jobId, itemId, ...res }) => {
-        if (jobId === activeJobId) {
-          const item = queue.find((q) => q.id === itemId);
-          if (!item || item.status === "completed") return;
-          updateItem(itemId, { status: "completed", progress: null, result: res });
-          void autoSendToPremiere(res, item.premiereProject);
-        }
-      }),
-      onRpcMessage("batchItemError", ({ jobId, itemId, message }) => {
-        if (jobId === activeJobId) {
-          updateItem(itemId, { status: "failed", progress: null, error: message });
-        }
-      }),
+      onRpcMessage("batchItemStart", ({ jobId, itemId }) => batch.progress(jobId, itemId, null)),
+      onRpcMessage("batchItemProgress", ({ jobId, itemId, ...progress }) =>
+        batch.progress(jobId, itemId, progress),
+      ),
+      onRpcMessage("batchItemComplete", ({ jobId, itemId, ...result }) =>
+        batch.complete(jobId, itemId, result),
+      ),
+      onRpcMessage("batchItemError", ({ jobId, itemId, message }) =>
+        batch.fail(jobId, itemId, message),
+      ),
       onRpcMessage("batchComplete", ({ jobId, ...res }) => {
-        if (jobId === activeJobId) {
-          activeJobId = null;
-          cancelling = false;
+        if (batch.finish(jobId, res.results)) {
           batchResult = res;
+          selectUnfinishedItem();
           if (res.failedCount === 0) {
             toast.success(
               res.completedCount === 1
@@ -671,17 +634,11 @@
           }
         }
       }),
-      onRpcMessage("batchCancelled", ({ jobId }) => {
-        if (jobId === activeJobId) {
-          activeJobId = null;
-          cancelling = false;
-          queue = queue.map((item) =>
-            item.status === "queued" || item.status === "running"
-              ? { ...item, status: "cancelled", progress: null }
-              : item,
-          );
-          toast.info("Conversion cancelled");
-        }
+      onRpcMessage("batchStopped", ({ jobId, error }) => {
+        if (!batch.stop(jobId, error)) return;
+        selectUnfinishedItem();
+        if (error) toast.error(error);
+        else toast.info("Conversion cancelled");
       }),
     ];
     return () => {
@@ -698,7 +655,7 @@
         <span
           class="border-border bg-secondary text-secondary-foreground rounded-md border px-1.5 py-0.5 text-[11px] font-medium"
         >
-          {toolchain?.hasLibplacebo ? "Vulkan" : "CPU"}
+          {toolchain?.hasLibplacebo ? "GPU" : "CPU"}
         </span>
       </div>
       <p class="text-muted-foreground text-xs">
@@ -716,7 +673,19 @@
           ? "That file is audio-only. Send it to an audio tool?"
           : `${audioHandoffPaths.length} files are audio-only. Send them to an audio tool?`}
       </span>
-      <div class="flex items-center gap-1.5">
+      <div class="flex flex-wrap items-center gap-1.5">
+        <Button
+          size="sm"
+          variant="outline"
+          onclick={() => {
+            const paths = [...audioHandoffPaths];
+            audioHandoffPaths = [];
+            onHandoff("audio-cleanup", paths, audioHandoffProject);
+          }}
+        >
+          <HugeiconsIcon icon={AiMicIcon} size={13} />
+          Audio Cleanup
+        </Button>
         <Button
           size="sm"
           variant="outline"
@@ -726,7 +695,7 @@
             onHandoff("vocal-separator", paths, audioHandoffProject);
           }}
         >
-          <HugeiconsIcon icon={AudioWave01Icon} size={13} />
+          <HugeiconsIcon icon={KeyframesMultipleRemoveIcon} size={13} />
           Separate vocals
         </Button>
         <Button
@@ -738,7 +707,7 @@
             onHandoff("transcribe", paths, audioHandoffProject);
           }}
         >
-          <HugeiconsIcon icon={Mic01Icon} size={13} />
+          <HugeiconsIcon icon={SpeachToTextIcon} size={13} />
           Transcribe
         </Button>
         <Button
@@ -822,7 +791,7 @@
       <div
         class="border-border bg-background text-muted-foreground group-hover:text-foreground flex size-11 items-center justify-center rounded-full border transition-colors"
       >
-        <HugeiconsIcon icon={ReplaceAllIcon} size={20} />
+        <HugeiconsIcon icon={Hdr01Icon} size={20} />
       </div>
       <div class="space-y-1">
         <p class="text-sm font-medium">
@@ -836,7 +805,7 @@
   {:else if selectedItem}
     <section class="flex flex-col gap-2">
       {#if isBatch}
-        {#if activeJobId}
+        {#if batch.busy}
           <div class="border-border bg-card flex flex-col gap-2 rounded-lg border px-3 py-2.5">
             <div class="flex items-center justify-between gap-2 text-xs">
               <span class="text-foreground font-medium">
@@ -850,11 +819,11 @@
                 <Button
                   variant="destructive"
                   size="sm"
-                  disabled={cancelling}
+                  disabled={batch.starting || batch.cancelling}
                   onclick={handleCancel}
                 >
                   <HugeiconsIcon icon={Cancel01Icon} size={14} />
-                  {cancelling ? "Cancelling..." : "Cancel"}
+                  {batch.cancelling ? "Cancelling..." : "Cancel"}
                 </Button>
               </div>
             </div>
@@ -865,7 +834,7 @@
               ></div>
             </div>
           </div>
-        {:else if batchResult}
+        {:else if batchResult || batch.action === "repeat"}
           <div
             class="border-border bg-card flex items-center justify-between gap-2 rounded-lg border px-3 py-2 text-xs"
           >
@@ -876,12 +845,14 @@
                 class="text-foreground shrink-0"
               />
               <span class="text-foreground font-medium">
-                Batch finished: {batchResult.completedCount} converted{#if batchResult.failedCount > 0},
-                  {batchResult.failedCount} failed{/if}
+                {batchProgressStats.completed} converted{#if batchProgressStats.failed > 0},
+                  {batchProgressStats.failed} unfinished{/if}
               </span>
-              <span class="text-muted-foreground">
-                · {(batchResult.durationMs / 1000).toFixed(1)}s
-              </span>
+              {#if batchResult}
+                <span class="text-muted-foreground">
+                  · Last run {(batchResult.durationMs / 1000).toFixed(1)}s
+                </span>
+              {/if}
             </div>
             <Button variant="ghost" size="icon" aria-label="Clear" onclick={handleReset}>
               <HugeiconsIcon icon={Cancel01Icon} size={14} />
@@ -899,7 +870,7 @@
       <div class="flex flex-col gap-2">
         {#each queue as item (item.id)}
           {const noticeText = $derived(
-            !item.media.isHdr && !activeJobId && item.status !== "completed"
+            !item.media.isHdr && !batch.busy && item.status !== "completed"
               ? `Not HDR (${item.media.colorPrimaries}/${item.media.colorTransfer}) — will normalize to standard SDR.`
               : null,
           )}
@@ -910,15 +881,12 @@
             isBatch ? Boolean(expandedInfoIds[item.id]) : !collapsedInfoIds[item.id],
           )}
           {const showItemProgress = $derived(
-            Boolean(activeJobId) &&
-              (item.status === "running" || (!isBatch && item.status === "queued")),
+            batch.busy && (item.status === "running" || (!isBatch && item.status === "queued")),
           )}
           {const showSingleCompleted = $derived(
-            !isBatch && Boolean(batchResult) && item.status === "completed" && Boolean(item.result),
+            !isBatch && !batch.busy && item.status === "completed" && Boolean(item.result),
           )}
-          {const showSingleFailed = $derived(
-            !isBatch && Boolean(batchResult) && item.status === "failed",
-          )}
+          {const showSingleFailed = $derived(!isBatch && !batch.busy && item.status === "failed")}
           {#snippet itemFooter()}
             <div class="flex w-full flex-col gap-2">
               {#if infoVisible}
@@ -990,14 +958,14 @@
                       <Button
                         variant="destructive"
                         size="sm"
-                        disabled={cancelling}
+                        disabled={batch.starting || batch.cancelling}
                         onclick={(e: MouseEvent) => {
                           e.stopPropagation();
                           void handleCancel();
                         }}
                       >
                         <HugeiconsIcon icon={Cancel01Icon} size={14} />
-                        {cancelling ? "Cancelling..." : "Cancel"}
+                        {batch.cancelling ? "Cancelling..." : "Cancel"}
                       </Button>
                     {/if}
                   </div>
@@ -1006,12 +974,13 @@
               {#if showSingleCompleted && item.result}
                 {const res = $derived(item.result)}
                 <div class="flex flex-col gap-2 pt-0.5">
-                  <p
-                    class="text-muted-foreground truncate font-mono text-[11px]"
-                    title={res.outputPath}
-                  >
-                    {res.outputPath}
-                  </p>
+                  <Hint text={res.outputPath} contentClass="break-all" stripTriggerAttrs>
+                    {#snippet children(props)}
+                      <p {...props} class="text-muted-foreground truncate font-mono text-[11px]">
+                        {res.outputPath}
+                      </p>
+                    {/snippet}
+                  </Hint>
                   <div class="flex flex-wrap items-center justify-between gap-2">
                     <div class="flex items-center gap-1.5">
                       <Button
@@ -1034,7 +1003,7 @@
                             onHandoff("vocal-separator", [res.outputPath], item.premiereProject);
                           }}
                         >
-                          <HugeiconsIcon icon={AudioWave01Icon} size={13} />
+                          <HugeiconsIcon icon={KeyframesMultipleRemoveIcon} size={13} />
                           Separate vocals
                         </Button>
                         <Button
@@ -1045,7 +1014,7 @@
                             onHandoff("transcribe", [res.outputPath], item.premiereProject);
                           }}
                         >
-                          <HugeiconsIcon icon={Mic01Icon} size={13} />
+                          <HugeiconsIcon icon={SpeachToTextIcon} size={13} />
                           Transcribe
                         </Button>
                       {/if}
@@ -1093,14 +1062,7 @@
             </div>
           {/snippet}
 
-          <!-- svelte-ignore a11y_no_static_element_interactions -->
-          <!-- svelte-ignore a11y_click_events_have_key_events -->
-          <div
-            class={isBatch ? "cursor-pointer" : ""}
-            onclick={() => {
-              selectedItemId = item.id;
-            }}
-          >
+          {#snippet attachmentCard()}
             <Attachment
               title={item.media.fileName}
               badge={hdrBadgeLabel(item.media)}
@@ -1132,78 +1094,138 @@
                   {const res = $derived(item.result)}
                   <PremiereButton result={res} />
                   {#if item.media.hasAudio}
-                    <Button
-                      variant="ghost"
-                      size="icon"
-                      title="Transcribe output"
-                      aria-label="Transcribe output"
-                      onclick={(e: MouseEvent) => {
-                        e.stopPropagation();
-                        onHandoff("transcribe", [res.outputPath], item.premiereProject);
-                      }}
-                    >
-                      <HugeiconsIcon icon={Mic01Icon} size={14} />
-                    </Button>
+                    <Hint text="Separate vocals">
+                      {#snippet children(props)}
+                        <Button
+                          {...props}
+                          variant="ghost"
+                          size="icon"
+                          aria-label="Separate vocals"
+                          onclick={(e: MouseEvent) => {
+                            e.stopPropagation();
+                            onHandoff("vocal-separator", [res.outputPath], item.premiereProject);
+                          }}
+                        >
+                          <HugeiconsIcon icon={KeyframesMultipleRemoveIcon} size={14} />
+                        </Button>
+                      {/snippet}
+                    </Hint>
+                    <Hint text="Transcribe output">
+                      {#snippet children(props)}
+                        <Button
+                          {...props}
+                          variant="ghost"
+                          size="icon"
+                          aria-label="Transcribe output"
+                          onclick={(e: MouseEvent) => {
+                            e.stopPropagation();
+                            onHandoff("transcribe", [res.outputPath], item.premiereProject);
+                          }}
+                        >
+                          <HugeiconsIcon icon={SpeachToTextIcon} size={14} />
+                        </Button>
+                      {/snippet}
+                    </Hint>
                   {/if}
-                  <Button
-                    variant="outline"
-                    size="icon"
-                    title="Show in Folder"
-                    aria-label="Show in Folder"
-                    onclick={(e: MouseEvent) => {
-                      e.stopPropagation();
-                      void desktopRpc.revealFile({ filePath: res.outputPath });
-                    }}
-                  >
-                    <HugeiconsIcon icon={Folder01Icon} size={14} />
-                  </Button>
-                  <Button
-                    variant="secondary"
-                    size="icon"
-                    title="Open Video"
-                    aria-label="Open Video"
-                    onclick={(e: MouseEvent) => {
-                      e.stopPropagation();
-                      void desktopRpc.openFile({ filePath: res.outputPath });
-                    }}
-                  >
-                    <HugeiconsIcon icon={PlayIcon} size={14} />
-                  </Button>
-                {:else if !activeJobId && !batchResult}
+                  <Hint text="Show in Folder">
+                    {#snippet children(props)}
+                      <Button
+                        {...props}
+                        variant="outline"
+                        size="icon"
+                        aria-label="Show in Folder"
+                        onclick={(e: MouseEvent) => {
+                          e.stopPropagation();
+                          void desktopRpc.revealFile({ filePath: res.outputPath });
+                        }}
+                      >
+                        <HugeiconsIcon icon={Folder01Icon} size={14} />
+                      </Button>
+                    {/snippet}
+                  </Hint>
+                  <Hint text="Open Video">
+                    {#snippet children(props)}
+                      <Button
+                        {...props}
+                        variant="secondary"
+                        size="icon"
+                        aria-label="Open Video"
+                        onclick={(e: MouseEvent) => {
+                          e.stopPropagation();
+                          void desktopRpc.openFile({ filePath: res.outputPath });
+                        }}
+                      >
+                        <HugeiconsIcon icon={PlayIcon} size={14} />
+                      </Button>
+                    {/snippet}
+                  </Hint>
+                {:else if canConvert}
                   {#if !isBatch}
-                    <Button
-                      variant="ghost"
-                      class="text-muted-foreground hover:text-foreground h-max w-max p-1"
-                      title="Replace video"
-                      aria-label="Replace video"
-                      disabled={probing || isUpdating}
-                      onclick={(e: MouseEvent) => {
-                        e.stopPropagation();
-                        void handlePickInputs(true);
-                      }}
-                    >
-                      <HugeiconsIcon icon={Exchange01Icon} size={14} />
-                    </Button>
+                    <Hint text="Replace video">
+                      {#snippet children(props)}
+                        <Button
+                          {...props}
+                          variant="ghost"
+                          class="text-muted-foreground hover:text-foreground h-max w-max p-1"
+                          aria-label="Replace video"
+                          disabled={probing || isUpdating}
+                          onclick={(e: MouseEvent) => {
+                            e.stopPropagation();
+                            void handlePickInputs(true);
+                          }}
+                        >
+                          <HugeiconsIcon icon={Exchange01Icon} size={14} />
+                        </Button>
+                      {/snippet}
+                    </Hint>
                   {:else}
-                    <Button
-                      variant="ghost"
-                      class="text-muted-foreground hover:text-foreground h-max w-max p-1"
-                      onclick={(e: MouseEvent) => {
-                        e.stopPropagation();
-                        removeItem(item.id);
-                      }}
-                    >
-                      <HugeiconsIcon icon={Cancel01Icon} size={14} />
-                    </Button>
+                    <Hint text="Remove">
+                      {#snippet children(props)}
+                        <Button
+                          {...props}
+                          variant="ghost"
+                          class="text-muted-foreground hover:text-foreground h-max w-max p-1"
+                          aria-label="Remove"
+                          onclick={(e: MouseEvent) => {
+                            e.stopPropagation();
+                            removeItem(item.id);
+                          }}
+                        >
+                          <HugeiconsIcon icon={Cancel01Icon} size={14} />
+                        </Button>
+                      {/snippet}
+                    </Hint>
                   {/if}
                 {/if}
               {/snippet}
             </Attachment>
-          </div>
+          {/snippet}
+
+          {#if isBatch}
+            <div
+              class="cursor-pointer rounded-xl outline-none"
+              role="button"
+              tabindex="0"
+              aria-pressed={selectedItem?.id === item.id}
+              onclick={() => {
+                selectedItemId = item.id;
+              }}
+              onkeydown={(e) => {
+                if (e.target === e.currentTarget && (e.key === "Enter" || e.key === " ")) {
+                  e.preventDefault();
+                  selectedItemId = item.id;
+                }
+              }}
+            >
+              {@render attachmentCard()}
+            </div>
+          {:else}
+            {@render attachmentCard()}
+          {/if}
         {/each}
       </div>
 
-      {#if !activeJobId && !batchResult}
+      {#if canConvert}
         <div class="flex justify-end">
           <Button
             variant="ghost"
@@ -1218,7 +1240,7 @@
       {/if}
     </section>
 
-    {#if !activeJobId && !batchResult}
+    {#if canConvert && selectedItem.status !== "completed"}
       <section class="flex flex-col gap-3">
         {#if isBatch}
           <div class="flex items-center justify-between gap-2 text-xs">
@@ -1230,7 +1252,7 @@
             <Button
               variant="ghost"
               class="text-xs"
-              disabled={Boolean(activeJobId)}
+              disabled={batch.busy}
               onclick={applySelectedToAll}
             >
               apply to all
@@ -1246,7 +1268,7 @@
               bind:value={
                 () => selectedItem.format, (v) => updateSelectedItem({ format: v as OutputFormat })
               }
-              disabled={Boolean(activeJobId)}
+              disabled={batch.busy}
             >
               <Select.Trigger class="w-full text-xs">
                 {FORMAT_LABELS[selectedItem.format]}
@@ -1266,7 +1288,7 @@
               bind:value={
                 () => selectedItem.codec, (v) => updateSelectedItem({ codec: v as VideoCodec })
               }
-              disabled={Boolean(activeJobId)}
+              disabled={batch.busy}
             >
               <Select.Trigger class="w-full text-xs">
                 {CODEC_LABELS[selectedItem.codec]}
@@ -1287,7 +1309,7 @@
                 () => selectedItem.toneMap,
                 (v) => updateSelectedItem({ toneMap: v as ToneMapAlgorithm })
               }
-              disabled={Boolean(activeJobId)}
+              disabled={batch.busy}
             >
               <Select.Trigger class="w-full text-xs">
                 {TONEMAP_LABELS[selectedItem.toneMap]}
@@ -1308,7 +1330,7 @@
                 () => selectedItem.quality,
                 (v) => updateSelectedItem({ quality: v as QualityPreset })
               }
-              disabled={Boolean(activeJobId)}
+              disabled={batch.busy}
             >
               <Select.Trigger class="w-full text-xs">
                 {QUALITY_LABELS[selectedItem.quality]}
@@ -1329,7 +1351,7 @@
                 () => selectedItem.encoderPreference,
                 (v) => updateSelectedItem({ encoderPreference: v as EncoderPreference })
               }
-              disabled={Boolean(activeJobId)}
+              disabled={batch.busy}
             >
               <Select.Trigger class="w-full text-xs">
                 {selectedEncoderLabel}
@@ -1367,7 +1389,7 @@
           {#if isBatch}
             <div class="flex flex-col gap-1.5">
               <span class="text-muted-foreground text-xs font-medium">Batch Concurrency</span>
-              <Select.Root type="single" bind:value={concurrency} disabled={Boolean(activeJobId)}>
+              <Select.Root type="single" bind:value={concurrency} disabled={batch.busy}>
                 <Select.Trigger class="w-full text-xs">
                   {CONCURRENCY_LABELS[concurrency] ?? CONCURRENCY_LABELS["2"]}
                 </Select.Trigger>
@@ -1388,7 +1410,7 @@
               bind:value={
                 () => selectedItem.outputPath, (v) => updateSelectedItem({ outputPath: v })
               }
-              disabled={Boolean(activeJobId)}
+              disabled={batch.busy}
               class="h-8 font-mono text-xs md:text-xs"
             />
             <Button
@@ -1396,7 +1418,7 @@
               size="icon"
               aria-label="Choose output folder"
               class="border-input hover:bg-muted/50 dark:bg-input/30 dark:hover:bg-input/50 bg-transparent bg-clip-border"
-              disabled={Boolean(activeJobId)}
+              disabled={batch.busy}
               onclick={handlePickOutputFolder}
             >
               <HugeiconsIcon icon={Folder01Icon} size={14} />
@@ -1426,20 +1448,24 @@
     </div>
   {/if}
 
-  {#if queue.length > 0 && !activeJobId && !batchResult}
+  {#if queue.length > 0 && canConvert}
     <div class="flex items-center justify-end gap-2">
       <Button variant="ghost" size="icon" aria-label="Clear" onclick={handleReset}>
         <HugeiconsIcon icon={Cancel01Icon} size={14} />
       </Button>
       <Button
         class="px-3.5"
-        disabled={queue.some((item) => !item.outputPath.trim()) ||
+        disabled={queue.some((item) => item.status !== "completed" && !item.outputPath.trim()) ||
           installingToolchain ||
           probing ||
           isUpdating}
         onclick={handleConvert}
       >
-        Start
+        {batch.action === "retry"
+          ? "Retry failed"
+          : batch.action === "remaining"
+            ? "Run remaining"
+            : "Start"}
       </Button>
     </div>
   {/if}

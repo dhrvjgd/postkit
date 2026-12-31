@@ -146,6 +146,9 @@ export function parseWavPcm16Mono(buffer: Buffer): {
     const chunkSize = buffer.readUInt32LE(offset + 4);
     const body = offset + 8;
     if (chunkId === "fmt ") {
+      if (chunkSize < 16 || body + 16 > buffer.length) {
+        throw new Error("Truncated WAV fmt chunk");
+      }
       audioFormat = buffer.readUInt16LE(body);
       channels = buffer.readUInt16LE(body + 2);
       sampleRate = buffer.readUInt32LE(body + 4);
@@ -479,13 +482,24 @@ export async function alignWordsWithFuseAlign(params: {
   threads?: number;
   signal?: AbortSignal;
 }): Promise<TranscriptWord[]> {
+  params.signal?.throwIfAborted();
   if (params.words.length === 0) return [];
 
   const tokens = params.words.map((w) => w.word);
   const utf8Bytes = Buffer.byteLength(tokens.join(" "), "utf8");
+  let parsedWav: { samples: Int16Array; sampleRate: number } | null = null;
+  let durationSeconds =
+    typeof params.durationSeconds === "number" &&
+    Number.isFinite(params.durationSeconds) &&
+    params.durationSeconds > 0
+      ? params.durationSeconds
+      : 0;
+  if (durationSeconds <= 0) {
+    parsedWav = parseWavPcm16Mono(await readFile(params.wavPath, { signal: params.signal }));
+    durationSeconds = parsedWav.samples.length / parsedWav.sampleRate;
+  }
   const isLongForm =
-    (params.durationSeconds ?? 0) > FUSEALIGN_SINGLE_MAX_SECONDS ||
-    utf8Bytes > FUSEALIGN_SINGLE_MAX_BYTES;
+    durationSeconds > FUSEALIGN_SINGLE_MAX_SECONDS || utf8Bytes > FUSEALIGN_SINGLE_MAX_BYTES;
 
   if (!isLongForm) {
     const args = buildFuseAlignArgs({
@@ -505,6 +519,7 @@ export async function alignWordsWithFuseAlign(params: {
       readStreamToString(proc.stderr),
       proc.exited,
     ]);
+    params.signal?.throwIfAborted();
 
     if (exitCode !== 0) {
       throw new Error(
@@ -518,17 +533,20 @@ export async function alignWordsWithFuseAlign(params: {
   }
 
   // Long-form path: pre-chunk in JS and run a single `fusealign-cli --batch` invocation.
-  const wavBuf = await readFile(params.wavPath);
-  const { samples, sampleRate } = parseWavPcm16Mono(wavBuf);
+  const { samples, sampleRate } =
+    parsedWav ?? parseWavPcm16Mono(await readFile(params.wavPath, { signal: params.signal }));
   const plans = planFuseAlignChunks(params.words, samples, sampleRate);
   if (plans.length === 0) return [...params.words];
 
   const batchRows: string[] = [];
   for (const plan of plans) {
+    params.signal?.throwIfAborted();
     const s0 = Math.max(0, Math.floor(plan.windowStartSec * sampleRate));
     const s1 = Math.min(samples.length, Math.ceil(plan.windowEndSec * sampleRate));
     const chunkWavPath = join(params.tempDir, `fusealign-${plan.id}.wav`);
-    await writeFile(chunkWavPath, encodeWavPcm16Mono(samples.subarray(s0, s1), sampleRate));
+    await writeFile(chunkWavPath, encodeWavPcm16Mono(samples.subarray(s0, s1), sampleRate), {
+      signal: params.signal,
+    });
     batchRows.push(
       JSON.stringify({
         clip_id: plan.id,
@@ -555,20 +573,38 @@ export async function alignWordsWithFuseAlign(params: {
     signal: params.signal,
   });
   const [stderr, exitCode] = await Promise.all([readStreamToString(proc.stderr), proc.exited]);
+  params.signal?.throwIfAborted();
 
-  const rawOut = await readFile(outputJsonlPath, "utf8").catch(() => "");
-  if (!rawOut.trim()) {
+  if (exitCode !== 0) {
     throw new Error(
       stderr.trim().split(/\r?\n/).slice(-4).join("\n") ||
         `fusealign-cli --batch exited with code ${exitCode}`,
     );
   }
 
+  const rawOut = await readFile(outputJsonlPath, "utf8").catch(() => "");
+  if (!rawOut.trim()) {
+    throw new Error(
+      stderr.trim().split(/\r?\n/).slice(-4).join("\n") ||
+        `fusealign-cli --batch produced no output (exit ${exitCode})`,
+    );
+  }
+
   const chunkResults = new Map<string, TranscriptWord[]>();
-  for (const line of rawOut.split(/\r?\n/)) {
+  for (const [lineIdx, line] of rawOut.split(/\r?\n/).entries()) {
     const trimmed = line.trim();
     if (!trimmed) continue;
-    const row = JSON.parse(trimmed) as FuseAlignBatchRowJson;
+    let row: FuseAlignBatchRowJson;
+    try {
+      row = JSON.parse(trimmed) as FuseAlignBatchRowJson;
+    } catch (cause) {
+      throw new Error(
+        `Malformed FuseAlign batch JSONL at line ${lineIdx + 1}: ${
+          cause instanceof Error ? cause.message : String(cause)
+        }`,
+        { cause },
+      );
+    }
     if (typeof row.clip_id !== "string" || row.error || !row.words) continue;
     chunkResults.set(row.clip_id, parseFuseAlignWordArray(row.words));
   }
@@ -618,7 +654,7 @@ export function groupWordsIntoShortSegments(
     bucket.push(w);
     charCount += addedLen;
 
-    if (/[.?!]$/.test(w.word)) {
+    if (/[.?!।۔！？]$/.test(w.word)) {
       flush();
     }
   }

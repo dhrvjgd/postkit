@@ -31,10 +31,6 @@ jobs:
             os: macos-latest
             fusealign-dir: mac-arm64
             tolerate-media-tests: true
-          - label: macOS x64
-            os: macos-15-intel
-            fusealign-dir: mac-x64
-            tolerate-media-tests: true
 
     steps:
       - name: Checkout repository

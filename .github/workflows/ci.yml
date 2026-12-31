@@ -54,18 +54,28 @@ jobs:
         run: bun run check-types
 
       - name: Cache FFmpeg toolchain
+        if: runner.os != 'macOS'
         uses: actions/cache@v6
         with:
           path: ${{ runner.temp }}/postkit-ffmpeg
           key: ffmpeg-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('packages/media/src/toolchain.ts') }}
 
       - name: Install FFmpeg toolchain
+        if: runner.os != 'macOS'
         env:
           POSTKIT_BIN_DIR: ${{ runner.temp }}/postkit-ffmpeg
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           bun run ffmpeg:install
           echo "$POSTKIT_BIN_DIR" >> "$GITHUB_PATH"
+
+      # Avoid Evermeet x86_64 Rosetta hangs on arm64 and concurrent 429 rate limits on macOS CI.
+      - name: Install FFmpeg toolchain (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          if ! command -v ffmpeg >/dev/null 2>&1 || ! command -v ffprobe >/dev/null 2>&1; then
+            HOMEBREW_NO_AUTO_UPDATE=1 brew install ffmpeg
+          fi
 
       - name: Lint
         if: matrix.label == 'Linux x64'

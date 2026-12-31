@@ -122,12 +122,12 @@ export function resolveManagedBinDir(): string {
   return join(homedir(), ".local", "bin");
 }
 
-async function isRunnableBinary(filePath: string): Promise<boolean> {
+async function isRunnableBinary(filePath: string, timeoutMs = 3000): Promise<boolean> {
   if (!filePath) return false;
   try {
     const info = await stat(filePath);
     if (!info.isFile()) return false;
-    return (await runProcessExitCode(filePath, ["-version"], { timeoutMs: 3000 })) === 0;
+    return (await runProcessExitCode(filePath, ["-version"], { timeoutMs })) === 0;
   } catch {
     return false;
   }
@@ -1174,7 +1174,11 @@ export const installToolchain = (
       }
 
       const [okFfmpeg, okFfprobe] = yield* Effect.promise(() =>
-        Promise.all([isRunnableBinary(foundFfmpeg), isRunnableBinary(foundFfprobe)]),
+        // First execution of downloaded binaries (e.g. under Rosetta 2 or AV scanning) can exceed 3s.
+        Promise.all([
+          isRunnableBinary(foundFfmpeg, 15_000),
+          isRunnableBinary(foundFfprobe, 15_000),
+        ]),
       );
       if (!okFfmpeg || !okFfprobe) {
         return yield* new ToolchainError({

@@ -40,7 +40,7 @@ describe("audio cleanup", () => {
     else process.env["POSTKIT_CLEANUP_DIR"] = prevCleanupDir;
     if (prevCrispAsrPath === undefined) delete process.env["POSTKIT_CRISPASR_PATH"];
     else process.env["POSTKIT_CRISPASR_PATH"] = prevCrispAsrPath;
-    await rm(root, { recursive: true, force: true });
+    await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   });
 
   test("marks DeepFilterNet3 CPU-only and builds expected CLI args", () => {
@@ -142,7 +142,7 @@ describe("audio cleanup", () => {
       gpuLabel: "GPU (CUDA)",
       provider: "cuda",
     });
-  });
+  }, 30_000);
 
   test("rejects device=gpu when CrispASR has no GPU backend", async () => {
     const modelsDir = resolveCleanupModelsDir();
@@ -178,7 +178,7 @@ describe("audio cleanup", () => {
         }).pipe(Effect.provide(ToolchainLive)),
       ),
     ).rejects.toThrow("GPU acceleration isn't available yet");
-  });
+  }, 30_000);
 
   test("rejects a cleanup output that resolves to the input", async () => {
     const targetCleanPath = join(root, "clip_clean_clean.wav");
@@ -263,7 +263,7 @@ describe("audio cleanup", () => {
     ]);
     expect(decoded.exitCode).toBe(0);
     expect(decoded.stdout).toBe(reference.stdout);
-  });
+  }, 30_000);
 
   test("finishes a verbose cleanup without overwriting existing audio", async () => {
     await mkdir(resolveCleanupModelsDir(), { recursive: true });
@@ -295,12 +295,12 @@ describe("audio cleanup", () => {
         modelId: sidon.id,
         device: "cpu",
       }).pipe(Effect.provide(ToolchainLive)),
-      { signal: AbortSignal.timeout(4000) },
+      { signal: AbortSignal.timeout(15_000) },
     );
     expect(result.outputPath).toBe(join(root, "voice_clean (2).wav"));
     expect(await readFile(original, "utf8")).toBe("keep");
     expect((await stat(result.outputPath)).size).toBeGreaterThan(64);
-  });
+  }, 30_000);
 
   test("keeps CrispASR runtime when deleting Sidon and allows manual uninstall afterwards", async () => {
     const modelsDir = resolveCleanupModelsDir();

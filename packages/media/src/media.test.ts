@@ -14,6 +14,7 @@ import {
   detectHardwareEncoders,
   escapeFfmpegFilterValue,
   getToolchainStatus,
+  isNonRetryableConversionError,
   probeVideo,
   probeVideos,
   probeVideosSettled,
@@ -143,6 +144,32 @@ describe("@postkit/media", () => {
     // Replace the executable in place. The previous result must not survive.
     await testCli(path, 'console.log("updated binary"); process.exit(0);');
     expect(await Effect.runPromise(checkLibplaceboSupport(fakeBin))).toBe(true);
+  }, 30_000);
+
+  test("allows fallback on missing hardware libs/devices while aborting non-retryable I/O errors", () => {
+    const missingVaapi = [
+      "[CUDA @ 0x563641411c40] Cannot load libcuda.so.1",
+      "Device creation failed: -1.",
+      "implib-gen: libva-drm.so.2: failed to load library 'libva-drm.so.2' via dlopen: libva-drm.so.2: cannot open shared object file: No such file or directory",
+      'ffmpeg: libva-drm.so.2.init.c:122: load_library: Assertion `0 && "Assertion in generated code"\' failed.',
+    ].join("\n");
+    expect(isNonRetryableConversionError(missingVaapi)).toBe(false);
+    expect(
+      isNonRetryableConversionError(
+        "[AVHWDeviceContext @ 0x1] Failed to open /dev/dri/renderD128: Permission denied.",
+      ),
+    ).toBe(false);
+
+    expect(
+      isNonRetryableConversionError("[in#0 @ 0x1] Error opening input: No such file or directory"),
+    ).toBe(true);
+    expect(
+      isNonRetryableConversionError(
+        "[out#0/mp4 @ 0x1] Error opening output /tmp/out.mp4: Permission denied",
+      ),
+    ).toBe(true);
+    expect(isNonRetryableConversionError("No space left on device")).toBe(true);
+    expect(isNonRetryableConversionError("moov atom not found")).toBe(true);
   });
 
   test("rejects identical input and output paths", async () => {

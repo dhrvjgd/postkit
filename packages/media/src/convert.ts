@@ -766,20 +766,17 @@ const runFfmpegAttempt = (
 const NON_RETRYABLE_CONVERSION_PATTERNS = [
   /no space left on device/i,
   /\benospc\b/i,
-  /permission denied/i,
-  /\beacces\b/i,
-  /\beperm\b/i,
   /read-only file system/i,
   /cannot create output directory/i,
   /cannot save converted file/i,
-  /no such file or directory/i,
   /invalid data found when processing input/i,
   /moov atom not found/i,
   /corrupt/i,
   /disk quota exceeded/i,
+  /error opening (?:input|output)\b[^\n]*(?:no such file or directory|permission denied|\beacces\b|\beperm\b)/i,
 ];
 
-function isNonRetryableConversionError(message: string): boolean {
+export function isNonRetryableConversionError(message: string): boolean {
   return NON_RETRYABLE_CONVERSION_PATTERNS.some((pattern) => pattern.test(message));
 }
 

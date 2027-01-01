@@ -62,13 +62,14 @@ jobs:
           bun run ffmpeg:install
           echo "$POSTKIT_BIN_DIR" >> "$GITHUB_PATH"
 
-      # Avoid Evermeet x86_64 Rosetta hangs on arm64 and concurrent 429 rate limits on macOS CI.
+      # Homebrew's standard ffmpeg omits zscale; ffmpeg-full (keg-only) includes zscale and libplacebo.
       - name: Install FFmpeg toolchain (macOS)
         if: runner.os == 'macOS'
         run: |
-          if ! command -v ffmpeg >/dev/null 2>&1 || ! command -v ffprobe >/dev/null 2>&1; then
-            HOMEBREW_NO_AUTO_UPDATE=1 brew install ffmpeg
+          if ! brew list --versions ffmpeg-full >/dev/null 2>&1; then
+            HOMEBREW_NO_AUTO_UPDATE=1 brew install ffmpeg-full
           fi
+          echo "$(brew --prefix ffmpeg-full)/bin" >> "$GITHUB_PATH"
 
       - name: Lint
         if: matrix.label == 'Linux x64'

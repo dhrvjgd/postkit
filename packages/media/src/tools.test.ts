@@ -507,9 +507,9 @@ describe("FuseAlign v2 forced aligner helpers", () => {
         }),
       ).rejects.toThrow("Cancelled before reading audio");
     } finally {
-      await rm(dir, { recursive: true, force: true });
+      await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     }
-  });
+  }, 30_000);
 
   test("makeTimingsGapless snaps each endMs to the next startMs", () => {
     expect(

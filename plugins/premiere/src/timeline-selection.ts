@@ -1,11 +1,17 @@
 import type { premierepro } from "@adobe/premierepro";
 
-import { activeProject, getSelectedAudioClips, type ProjectInfo } from "./premiere.ts";
+import {
+  activeProject,
+  audioSelectionFingerprint,
+  getSelectedAudioClips,
+  type ProjectInfo,
+} from "./premiere.ts";
 
 interface Timeline {
   projectId: string;
   sequence: ProjectInfo;
   selectedAudioCount: number;
+  selectionFingerprint?: string;
 }
 
 // Workflow buttons depend on audible clips in a specific edit. The source-file
@@ -37,16 +43,21 @@ export class TimelineSelection {
     const target = this.target;
     if (!target) return;
     const revision = ++this.revision;
-    const count = await this.read(target, true);
-    if (revision === this.revision && count !== undefined) target.selectedAudioCount = count;
+    const selection = await this.read(target, true);
+    if (revision === this.revision && selection !== undefined) {
+      target.selectedAudioCount = selection.count;
+      target.selectionFingerprint = selection.fingerprint;
+    }
   }
 
   async checkStart(target: Readonly<Timeline>, selectionOnly: boolean) {
-    const count = await this.read(target, selectionOnly);
-    if (target !== this.target || count === undefined) {
+    const selection = await this.read(target, selectionOnly);
+    if (target !== this.target || selection === undefined) {
       throw new Error("The active timeline changed. Review the sequence and try again.");
     }
-    if (selectionOnly && !count) throw new Error("Select audio clips on the timeline first.");
+    if (selectionOnly && !selection.fingerprint)
+      throw new Error("Select audio clips on the timeline first.");
+    return selection.fingerprint;
   }
 
   private async activeSequence(target: Readonly<Timeline>) {
@@ -62,9 +73,13 @@ export class TimelineSelection {
     try {
       const sequence = await this.activeSequence(target);
       if (!sequence) return;
-      if (!selectionOnly) return 0;
+      if (!selectionOnly) return { count: 0, fingerprint: undefined };
       const clips = await getSelectedAudioClips(this.ppro, sequence).catch(() => null);
-      if (await this.activeSequence(target)) return clips?.audible.length ?? 0;
+      if (await this.activeSequence(target))
+        return {
+          count: clips?.audible.length ?? 0,
+          fingerprint: audioSelectionFingerprint(clips?.audible ?? []),
+        };
     } catch {
       return undefined;
     }

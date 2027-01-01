@@ -76,6 +76,7 @@ export interface WorkflowStart {
   filePaths: string[];
   projectId?: string;
   sequenceId?: string;
+  selectionFingerprint?: string;
 }
 
 export interface WorkflowProgress {
@@ -90,6 +91,7 @@ export interface WorkflowRun extends WorkflowProgress {
   /** The sequence actually received for this run, independent of the panel's live selection. */
   timeline?: { name: string; scope: "timeline" | "selected" };
   presetRequiredFor?: string;
+  warning?: string;
   total: number;
   phase: "running" | "importing" | "cancelling" | "completed" | "cancelled" | "failed";
   outputs: string[];

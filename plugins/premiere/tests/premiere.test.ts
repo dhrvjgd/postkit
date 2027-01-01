@@ -835,6 +835,9 @@ function makeTrackItem(start: number, end: number, selected: boolean, disabled =
     isDisabled: async () => itemDisabled,
     getStartTime: async () => ({ seconds: start }),
     getEndTime: async () => ({ seconds: end }),
+    getProjectItem: async () => ({ getId: () => "same-media" }),
+    getInPoint: async () => ({ seconds: 0 }),
+    getOutPoint: async () => ({ seconds: end - start }),
     createSetDisabledAction: mock((value: boolean) => () => {
       itemDisabled = value;
     }),
@@ -1009,9 +1012,20 @@ test("selectionOnly workflow buttons require selected timeline audio clips", asy
   hooks.hide();
 });
 
+async function selectedRequest(ppro: any) {
+  const project = await premiere.activeProject(ppro);
+  const sequence = await project?.getActiveSequence();
+  const clips = await premiere.getSelectedAudioClips(ppro, sequence);
+  return {
+    ...exportRequest,
+    scope: "selected" as const,
+    selectionFingerprint: premiere.audioSelectionFingerprint(clips.audible),
+  };
+}
+
 test("selected-layer export isolates selected clips on a temporary clone, exports first-to-last range, and deletes the clone", async () => {
   const { ppro, active, encoder, tracks, cloneTracks, cloneA1Items, range } = selectedExportHost();
-  await premiere.exportTimelineAudio(ppro, { ...exportRequest, scope: "selected" }, () => true);
+  await premiere.exportTimelineAudio(ppro, await selectedRequest(ppro), () => true);
   expect(tracks[1].muted).toBe(false);
   expect(cloneTracks[0].muted).toBe(false);
   expect(cloneTracks[1].muted).toBe(true);
@@ -1034,13 +1048,13 @@ test("selected-layer export cleans up the clone even when export fails and rejec
   const failing = selectedExportHost();
   failing.encoder.exportSequence.mockRejectedValue(new Error("Export aborted"));
   await expect(
-    premiere.exportTimelineAudio(failing.ppro, { ...exportRequest, scope: "selected" }, () => true),
+    premiere.exportTimelineAudio(failing.ppro, await selectedRequest(failing.ppro), () => true),
   ).rejects.toThrow("Export aborted");
   expect(failing.active.deleteSequence).toHaveBeenCalledTimes(1);
 
   const empty = selectedExportHost(false, false);
   await expect(
-    premiere.exportTimelineAudio(empty.ppro, { ...exportRequest, scope: "selected" }, () => true),
+    premiere.exportTimelineAudio(empty.ppro, await selectedRequest(empty.ppro), () => true),
   ).rejects.toThrow("Select audio clips");
   expect(empty.active.deleteSequence).not.toHaveBeenCalled();
 });
@@ -1049,10 +1063,46 @@ test("selected-layer export stops if a selected clip is missing from the tempora
   const { ppro, active, encoder, cloneA1Items } = selectedExportHost();
   cloneA1Items.pop();
   await expect(
-    premiere.exportTimelineAudio(ppro, { ...exportRequest, scope: "selected" }, () => true),
+    premiere.exportTimelineAudio(ppro, await selectedRequest(ppro), () => true),
   ).rejects.toThrow("changed");
   expect(encoder.exportSequence).not.toHaveBeenCalled();
   expect(active.deleteSequence).toHaveBeenCalledTimes(1);
+});
+
+for (const change of ["take", "source range"]) {
+  test(`selected export rejects a different ${change} at the same time in the clone`, async () => {
+    const { ppro, active, tracks, cloneA1Items, encoder } = selectedExportHost(true, false);
+    const source = (id: string, offset: number) => ({
+      getProjectItem: async () => ({ getId: () => id }),
+      getInPoint: async () => ({ seconds: offset }),
+      getOutPoint: async () => ({ seconds: offset + 4 }),
+    });
+    Object.assign(tracks[0]!.getTrackItems()[0]!, source("original", 1));
+    Object.assign(
+      cloneA1Items[0]!,
+      change === "take" ? source("alternate", 1) : source("original", 2),
+    );
+    await expect(
+      premiere.exportTimelineAudio(ppro, await selectedRequest(ppro), () => true),
+    ).rejects.toThrow("selected audio changed");
+    expect(encoder.exportSequence).not.toHaveBeenCalled();
+    expect(active.deleteSequence).toHaveBeenCalledTimes(1);
+  });
+}
+
+test("an unreadable source cannot be mistaken for a verified matching take", async () => {
+  const { ppro, tracks, cloneA1Items, encoder } = selectedExportHost(true, false);
+  const unreadable = async () => {
+    throw new Error("Premiere could not read the project item.");
+  };
+  tracks[0]!.getTrackItems()[0]!.getProjectItem = unreadable;
+  cloneA1Items[0]!.getProjectItem = unreadable;
+  await expect(
+    selectedRequest(ppro).then((request) =>
+      premiere.exportTimelineAudio(ppro, request, () => true),
+    ),
+  ).rejects.toThrow();
+  expect(encoder.exportSequence).not.toHaveBeenCalled();
 });
 
 test("selected-layer export keeps the sequence the editor switched to during export", async () => {
@@ -1061,7 +1111,7 @@ test("selected-layer export keeps the sequence the editor switched to during exp
     active.getActiveSequence = mock(async () => ({ guid: "other", name: "Other edit" }));
     return true;
   });
-  await premiere.exportTimelineAudio(ppro, { ...exportRequest, scope: "selected" }, () => true);
+  await premiere.exportTimelineAudio(ppro, await selectedRequest(ppro), () => true);
   expect(active.setActiveSequence).not.toHaveBeenCalled();
   expect(active.deleteSequence).toHaveBeenCalledTimes(1);
 });
@@ -1075,7 +1125,7 @@ test("selected-layer export rejects addAction returning false and setMute return
   await expect(
     premiere.exportTimelineAudio(
       rejectedClone.ppro,
-      { ...exportRequest, scope: "selected" },
+      await selectedRequest(rejectedClone.ppro),
       () => true,
     ),
   ).rejects.toThrow("cloning");
@@ -1085,7 +1135,7 @@ test("selected-layer export rejects addAction returning false and setMute return
   await expect(
     premiere.exportTimelineAudio(
       rejectedMute.ppro,
-      { ...exportRequest, scope: "selected" },
+      await selectedRequest(rejectedMute.ppro),
       () => true,
     ),
   ).rejects.toThrow("mute");
@@ -1095,7 +1145,7 @@ test("selected-layer export rejects addAction returning false and setMute return
 test("selected-layer export sets Out before In when old Out precedes minStart", async () => {
   const { ppro, range, rangeOrder, setInitialRange } = selectedExportHost(false, true);
   setInitialRange(0, 5);
-  await premiere.exportTimelineAudio(ppro, { ...exportRequest, scope: "selected" }, () => true);
+  await premiere.exportTimelineAudio(ppro, await selectedRequest(ppro), () => true);
   expect(range).toEqual({ in: 10, out: 14 });
   expect(rangeOrder).toEqual(["out", "in"]);
 });
@@ -1115,7 +1165,7 @@ test("selected-layer export does not delete unknown sequences when multiple clon
     return true;
   };
   await expect(
-    premiere.exportTimelineAudio(ppro, { ...exportRequest, scope: "selected" }, () => true),
+    premiere.exportTimelineAudio(ppro, await selectedRequest(ppro), () => true),
   ).rejects.toThrow("uniquely identify");
   expect(active.deleteSequence).not.toHaveBeenCalled();
 });
@@ -1130,7 +1180,7 @@ test("selected-layer export preserves the original error if setActiveSequence th
     throw new Error("Host restore threw");
   });
   await expect(
-    premiere.exportTimelineAudio(ppro, { ...exportRequest, scope: "selected" }, () => true),
+    premiere.exportTimelineAudio(ppro, await selectedRequest(ppro), () => true),
   ).rejects.toThrow("Export exploded");
   expect(active.deleteSequence).not.toHaveBeenCalled();
 });
@@ -1166,6 +1216,35 @@ const selectionWorkflow = () => ({
     busy: false,
     message: "",
   },
+});
+
+test("large selections fit the bridge limit on both poll and workflow start", async () => {
+  const { ppro, tracks } = selectedExportHost();
+  const time = (seconds: number) => ({ seconds, ticks: String(seconds * 254016000000) });
+  const items = Array.from({ length: 2500 }, (_, i) => ({
+    ...makeTrackItem(i, i + 1, true),
+    getStartTime: async () => time(i),
+    getEndTime: async () => time(i + 1),
+    getProjectItem: async () => ({ getId: () => String(2000 + i) }),
+    getInPoint: async () => time(2 * i),
+    getOutPoint: async () => time(2 * i + 1),
+  }));
+  tracks[0]!.getTrackItems = () => items;
+  const { controls, requests, timers, hooks } = await panel(ppro, selectionWorkflow);
+  await flush();
+  await nextPoll(timers);
+  const poll = requests.at(-1).body;
+  expect(poll.supportsSelectionFingerprint).toBe(true);
+  expect(poll.selectionFingerprint).toBeTruthy();
+  expect(Buffer.byteLength(JSON.stringify(poll))).toBeLessThan(256 * 1024);
+
+  items.reverse();
+  await controls.recipes.children[0].click();
+  const start = requests.at(-1);
+  expect(start.url).toEndWith("/workflow");
+  expect(start.body.selectionFingerprint).toBe(poll.selectionFingerprint);
+  expect(Buffer.byteLength(JSON.stringify(start.body))).toBeLessThan(256 * 1024);
+  hooks.hide();
 });
 
 for (const change of ["sequence", "project"]) {
@@ -1214,6 +1293,7 @@ for (const change of ["sequence", "project"]) {
       id: "sel",
       projectId: active.guid.toString(),
       sequenceId: next.guid,
+      selectionFingerprint: expect.any(String),
     });
     hooks.hide();
   });
@@ -1374,4 +1454,57 @@ test("non-401 HTTP error on /v1/result does not flip connection to Reconnecting"
   expect(controls.connection.textContent).toBe("Connected");
   expect(controls.message.textContent).toBe("Server busy.");
   hooks.hide();
+});
+
+test("selected export rejects a different selection in the same sequence before cloning", async () => {
+  const { ppro, sequence, tracks, encoder, getClone } = selectedExportHost(true, false);
+  const original = await premiere.getSelectedAudioClips(ppro, sequence as any);
+  const selectionFingerprint = premiere.audioSelectionFingerprint(original.audible);
+  tracks[0]!.getTrackItems = () => [makeTrackItem(5, 8, true)];
+  await expect(
+    premiere.exportTimelineAudio(
+      ppro,
+      {
+        ...exportRequest,
+        scope: "selected",
+        selectionFingerprint,
+      },
+      () => true,
+    ),
+  ).rejects.toThrow("selected audio changed");
+  expect(encoder.exportSequence).not.toHaveBeenCalled();
+  expect(getClone()).toBeNull();
+});
+
+test("selection fingerprint includes source identity even when sequence range is unchanged", async () => {
+  const { ppro, sequence, tracks } = selectedExportHost(true, false);
+  const take = (id: string) =>
+    Object.assign(makeTrackItem(0, 4, true), {
+      getProjectItem: async () => ({ getId: () => id }),
+    });
+  tracks[0]!.getTrackItems = () => [take("first")];
+  const first = premiere.audioSelectionFingerprint(
+    (await premiere.getSelectedAudioClips(ppro, sequence as any)).audible,
+  );
+  tracks[0]!.getTrackItems = () => [take("second")];
+  const second = premiere.audioSelectionFingerprint(
+    (await premiere.getSelectedAudioClips(ppro, sequence as any)).audible,
+  );
+  expect(first).not.toBe(second);
+});
+
+test("selected export reports failed clone deletion without discarding rendered media", async () => {
+  const { ppro, active, encoder } = selectedExportHost();
+  active.deleteSequence.mockResolvedValue(false);
+  const warning = await premiere.exportTimelineAudio(ppro, await selectedRequest(ppro), () => true);
+  expect(warning).toContain("could not confirm removal");
+  expect(encoder.exportSequence).toHaveBeenCalledTimes(1);
+});
+
+test("an older desktop cannot request an unverified selected-range export", async () => {
+  const { ppro, encoder } = selectedExportHost();
+  await expect(
+    premiere.exportTimelineAudio(ppro, { ...exportRequest, scope: "selected" }, () => true),
+  ).rejects.toThrow("Update the PostKit desktop");
+  expect(encoder.exportSequence).not.toHaveBeenCalled();
 });

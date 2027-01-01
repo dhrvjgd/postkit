@@ -1,4 +1,4 @@
-import { rm, writeFile } from "node:fs/promises";
+import { rm, truncate, writeFile } from "node:fs/promises";
 
 /** Make a real, directly spawnable CLI for tests, including on Windows without a shell. */
 export async function testCli(path: string, source: string): Promise<string> {
@@ -15,4 +15,10 @@ export async function testCli(path: string, source: string): Promise<string> {
   } finally {
     await rm(entry, { force: true });
   }
+}
+
+/** Model fixtures have the same on-disk size as the pinned asset without allocating a large JS buffer. */
+export async function testModelFile(path: string, size: number): Promise<void> {
+  await writeFile(path, "");
+  await truncate(path, size);
 }

@@ -9,7 +9,7 @@ Desktop toolkit for local audio cleanup, transcription, stem separation, and HDR
 - **Color-accurate HDR → SDR tone mapping** using Vulkan `libplacebo` when available, with automatic CPU `zscale` + `tonemap` fallback (`Natural`, `BT.2446a`, `Spline`, `Hable`, `BT.2390`, `Mobius`, `Reinhard`).
 - **Hardware & software encoding** supporting **NVIDIA** (`nvenc`), **Intel** (`qsv` / `vaapi`), **AMD** (`amf` / `vaapi`), **Apple** (`videotoolbox`), and **CPU** (`libx264`, `libx265`, `prores_ks`), plus hardware-accelerated decoding (`-hwaccel auto`).
 - **Formats & quality tiers**: `MP4`, `MKV`, and `MOV`, with `H.264`, `H.265`, and `ProRes 422` codecs across `Lossless`, `High`, `Balanced`, and `Low` presets.
-- **Immediate cancellation & atomic writes**: Fiber interruption kills `ffmpeg` immediately and cleans up partial temporary files.
+- **Safe exports** use hard links or an exclusive rename to publish finished files without overwriting existing ones. On restart, PostKit checks for abandoned temporary copies and removes those it can verify. On drives that support neither operation, an output can appear while copying and a crash can leave an incomplete file.
 - **CI/CD-friendly FFmpeg toolchain**: Resolves `POSTKIT_FFMPEG_PATH` / `POSTKIT_FFPROBE_PATH` → managed `POSTKIT_BIN_DIR` → system `PATH`, or downloads pinned FFmpeg 9.1 static builds with SHA-256 / size verification.
 - **Auto-updates**: Built-in `electron-updater` integration checks GitHub Releases (or `POSTKIT_RELEASE_URL`), downloads updates with progress, and restarts automatically.
 
@@ -18,7 +18,7 @@ Desktop toolkit for local audio cleanup, transcription, stem separation, and HDR
 Open **Workflows** at the top of the sidebar. New workflows start empty with **Add step** open. Give the workflow a name and choose an input. Click a step to add it or drag it into position. Click an existing step to change its settings. Use the grips to reorder steps and files, or focus a grip and press ↑ or ↓.
 
 - **Local files** accepts audio or video. Drop files or use the picker. Each file runs separately until **Combine audio** joins the clips in list order or mixes them from the same start time. **Combine audio** stays inactive until 2 or more files with audio are attached. Put **Audio Cleanup** before combining to clean each clip independently. Without an output folder selection, results go beside the first input.
-- **Premiere** appears when the panel connects and is the default input for a new workflow while connected. Running it requires panel v1.2.0 or later. The run shows the sequence name and scope once PostKit receives its audio. By default it renders the entire active sequence as one temporary WAV with Premiere’s cuts, gaps, fades and effects. Mute tracks you want to exclude. Add **Combine audio** to choose between **Selected clips (first to last)** (isolates selected timeline audio clips on a temporary sequence clone, keeping cuts, gaps and effects) and **Entire timeline (start to end)**. Selected-layer export checks track mute state rather than track solo state, so unsoloed tracks that are not muted are still included unless excluded by selection. PostKit looks for the installed Waveform Audio preset. If it cannot locate one, use **Choose preset** to select a WAV export preset (`.epr`). The default output folder is **Downloads / PostKit**.
+- **Premiere** appears when the panel connects and is the default input for a new workflow while connected. Full-timeline workflows require panel v1.2.0 or later. To use **Selected clips**, install PostKit v0.4.1 or later and panel v1.2.1 or later. The run shows the sequence name and scope once PostKit receives its audio. By default it renders the entire active sequence as one temporary WAV with Premiere’s cuts, gaps, fades and effects. Mute tracks you want to exclude. Add **Combine audio** to choose between **Selected clips (first to last)** (isolates selected timeline audio clips on a temporary sequence clone, keeping cuts, gaps and effects) and **Entire timeline (start to end)**. Selected-layer export checks track mute state rather than track solo state, so unsoloed tracks that are not muted are still included unless excluded by selection. PostKit looks for the installed Waveform Audio preset. If it cannot locate one, use **Choose preset** to select a WAV export preset (`.epr`). The default output folder is **Downloads / PostKit**.
 
 For captions, try **Premiere → Audio Cleanup → Transcribe → Send to Premiere Pro**. Skip audio cleanup if Premiere already handles it. Save the workflow once in PostKit, then click **Start `<name>`** under **Timeline workflows** in the Premiere panel for each new edit. Keep PostKit and the panel open. You can also start any workflow with **Run workflow** in PostKit. Saving stores the steps, source type and output settings. Local input files and the current sequence are selected at run time.
 
@@ -28,7 +28,7 @@ PostKit checks the selected models, runtimes and devices before requesting a tim
 
 The **Output** preview lists the formats and file counts PostKit will save. **HDR to SDR** keeps one video per input even when later steps combine or process the audio. Add **Export audio** to choose WAV, FLAC or MP3. PostKit adds a number to filenames to avoid overwriting existing files.
 
-**Send to Premiere Pro** imports the results into the selected Project panel bin. When it follows **Transcribe**, only SRT captions go to Premiere. PostKit saves an extra SRT if needed. Workflow imports are independent of the standalone tools’ automatic send and timeline placement settings. If the import fails, the saved files remain available in PostKit. Cancelling stops the workflow. A render already underway in Premiere may need to be cancelled there too.
+**Send to Premiere Pro** imports the results into the selected Project panel bin. When it follows **Transcribe**, only SRT captions go to Premiere. PostKit saves an extra SRT if needed. Workflow imports are independent of the standalone tools’ automatic send and timeline placement settings. If the import fails, the saved files remain available in PostKit. For Selected clips, the rendered audio starts at the first selected clip, so place range-relative captions at that point in the edit; use Entire timeline when you need captions timed from sequence start. Cancelling stops the workflow. If Premiere is already rendering, cancel the export there; PostKit waits for the panel's acknowledgement before removing its temporary WAV. If the connection is closed or the render times out without acknowledgement, PostKit retains the temporary folder and shows its path so it can be cleaned up after Premiere stops rendering. If a temporary sequence cannot be removed, PostKit reports a cleanup warning without discarding a successful render.
 
 ## Batch retries
 
@@ -45,7 +45,7 @@ Model and runtime downloads can be cancelled mid-flight and clean up partial fil
 
 ## Storage
 
-Open **Storage** in the sidebar to inspect disk usage across downloaded models and runtimes (Transcribe, FuseAlign, Stem Separator, and Audio Cleanup) and remove individual models or unused runtimes. Shared runtimes stay protected until models depending on them are removed.
+Open **Storage** in the sidebar to inspect disk usage across downloaded models and runtimes (Transcribe, FuseAlign, Stem Separator, and Audio Cleanup) and delete individual models or unused runtimes. Click **Delete**, check the name and size, then confirm. PostKit protects runtimes while installed models depend on them.
 
 ## Premiere Pro
 
@@ -83,6 +83,7 @@ For local testing, run `bun run premiere:build`, then open [the independent inst
 ## Prerequisites
 
 - [Bun](https://bun.sh) 1.5+
+- CMake 3.15+ and a C compiler for desktop development, builds, and media tests. These commands build the native rename helper automatically. The packaged app includes it.
 
 ## Commands
 

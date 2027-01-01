@@ -15,6 +15,11 @@ files:
 asarUnpack:
   - resources/**
 extraResources:
+  - from: ../../packages/media/out/rename/bin
+    to: bin
+    filter:
+      - "postkit-rename"
+      - "postkit-rename.exe"
   - from: resources/fusealign/${os}-${arch}
     to: fusealign
     filter:

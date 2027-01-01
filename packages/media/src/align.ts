@@ -48,7 +48,7 @@ export function resolveDefaultFuseAlignThreads(cpuCount = cpus().length): number
   return Math.max(1, Math.min(8, cpuCount > 1 ? cpuCount - 1 : 1));
 }
 
-function parseFuseAlignWordArray(raw: unknown): TranscriptWord[] {
+function parseFuseAlignWordArray(raw: unknown, validIndexes?: Set<number>): TranscriptWord[] {
   if (!Array.isArray(raw)) {
     throw new Error("Unexpected FuseAlign output (expected JSON array)");
   }
@@ -62,6 +62,16 @@ function parseFuseAlignWordArray(raw: unknown): TranscriptWord[] {
     const endSec = typeof item.end === "number" && Number.isFinite(item.end) ? item.end : startSec;
     const startMs = Math.max(0, Math.round(startSec * 1000));
     const endMs = Math.max(startMs + 1, Math.round(endSec * 1000));
+    if (
+      typeof item.start === "number" &&
+      Number.isFinite(item.start) &&
+      item.start >= 0 &&
+      typeof item.end === "number" &&
+      Number.isFinite(item.end) &&
+      item.end > item.start &&
+      item.placed !== false
+    )
+      validIndexes?.add(out.length);
     out.push({ word, startMs, endMs });
   }
 
@@ -430,10 +440,11 @@ export function stitchFuseAlignChunkResults(
   originalWords: readonly TranscriptWord[],
   plans: readonly FuseAlignChunkPlan[],
   chunkResults: ReadonlyMap<string, readonly TranscriptWord[]>,
+  alignedWordIndexes?: Set<number>,
+  validChunkIndexes?: ReadonlyMap<string, ReadonlySet<number>>,
 ): TranscriptWord[] {
-  const best: Array<{ word: TranscriptWord; rank: number; score: number } | null> = new Array(
-    originalWords.length,
-  ).fill(null);
+  const best: Array<{ word: TranscriptWord; rank: number; score: number; valid: boolean } | null> =
+    new Array(originalWords.length).fill(null);
 
   for (const plan of plans) {
     const aligned = chunkResults.get(plan.id);
@@ -459,11 +470,20 @@ export function stitchFuseAlignChunkResults(
           word: { word: originalWords[globalIdx]!.word, startMs: shiftedStart, endMs: shiftedEnd },
           rank,
           score,
+          valid:
+            (!validChunkIndexes || validChunkIndexes.get(plan.id)?.has(j) === true) &&
+            w.word === originalWords[globalIdx]!.word &&
+            Number.isFinite(w.startMs) &&
+            Number.isFinite(w.endMs) &&
+            w.endMs > w.startMs,
         };
       }
     }
   }
 
+  best.forEach((entry, index) => {
+    if (entry?.valid) alignedWordIndexes?.add(index);
+  });
   return originalWords.map((orig, idx) => best[idx]?.word ?? orig);
 }
 
@@ -478,6 +498,8 @@ export async function alignWordsWithFuseAlign(params: {
   wavPath: string;
   tempDir: string;
   words: readonly TranscriptWord[];
+  /** Reports which words have actual, structurally matched alignment results. */
+  alignedWordIndexes?: Set<number>;
   durationSeconds?: number;
   threads?: number;
   signal?: AbortSignal;
@@ -528,8 +550,20 @@ export async function alignWordsWithFuseAlign(params: {
       );
     }
 
-    const aligned = parseFuseAlignOutput(stdout);
-    return aligned.length === params.words.length ? aligned : [...params.words];
+    const validIndexes = new Set<number>();
+    const aligned = parseFuseAlignWordArray(JSON.parse(stdout), validIndexes);
+    if (aligned.length !== params.words.length) return [...params.words];
+    aligned.forEach((word, index) => {
+      if (
+        validIndexes.has(index) &&
+        word.word === params.words[index]?.word &&
+        Number.isFinite(word.startMs) &&
+        Number.isFinite(word.endMs) &&
+        word.endMs > word.startMs
+      )
+        params.alignedWordIndexes?.add(index);
+    });
+    return aligned;
   }
 
   // Long-form path: pre-chunk in JS and run a single `fusealign-cli --batch` invocation.
@@ -591,6 +625,7 @@ export async function alignWordsWithFuseAlign(params: {
   }
 
   const chunkResults = new Map<string, TranscriptWord[]>();
+  const validChunkIndexes = new Map<string, Set<number>>();
   for (const [lineIdx, line] of rawOut.split(/\r?\n/).entries()) {
     const trimmed = line.trim();
     if (!trimmed) continue;
@@ -606,7 +641,9 @@ export async function alignWordsWithFuseAlign(params: {
       );
     }
     if (typeof row.clip_id !== "string" || row.error || !row.words) continue;
-    chunkResults.set(row.clip_id, parseFuseAlignWordArray(row.words));
+    const valid = new Set<number>();
+    chunkResults.set(row.clip_id, parseFuseAlignWordArray(row.words, valid));
+    validChunkIndexes.set(row.clip_id, valid);
   }
 
   if (chunkResults.size === 0) {
@@ -616,7 +653,13 @@ export async function alignWordsWithFuseAlign(params: {
     );
   }
 
-  return stitchFuseAlignChunkResults(params.words, plans, chunkResults);
+  return stitchFuseAlignChunkResults(
+    params.words,
+    plans,
+    chunkResults,
+    params.alignedWordIndexes,
+    validChunkIndexes,
+  );
 }
 
 /**

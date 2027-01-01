@@ -27,18 +27,10 @@
   let status = $state<StorageStatus | null>(null);
   let loading = $state(false);
   let busyError = $state<string | null>(null);
-  let deletingPath = $state<string | null>(null);
-  let uninstalling = $state<StorageRuntimeEntry["id"] | null>(null);
-  let confirmModel = $state<StoredModelEntry | null>(null);
+  let deleteTarget = $state.raw<StoredModelEntry | StorageRuntimeEntry | null>(null);
+  let deleting = $state(false);
 
-  const locked = $derived(
-    !isDesktopRuntime ||
-      busy ||
-      isUpdating ||
-      loading ||
-      Boolean(deletingPath) ||
-      Boolean(uninstalling),
-  );
+  const locked = $derived(!isDesktopRuntime || busy || isUpdating || loading || deleting);
   const installedRuntimes = $derived(
     (status?.runtimes ?? []).filter((row) => row.installed || row.sizeBytes > 0),
   );
@@ -70,47 +62,33 @@
     }
   }
 
-  async function handleDeleteModel(entry: StoredModelEntry) {
-    if (locked) return;
-    deletingPath = entry.filePath;
-    busyError = null;
-    try {
-      status = await desktopRpc.deleteStoredModel({ filePath: entry.filePath });
-      confirmModel = null;
-      toast.success(`Deleted ${entry.label}`);
-      onStorageChanged();
-    } catch (err) {
-      const msg = errorMessage(err);
-      busyError = msg;
-      toast.error(msg);
-    } finally {
-      deletingPath = null;
-    }
+  function itemName(entry: StoredModelEntry | StorageRuntimeEntry) {
+    return "title" in entry ? entry.title : entry.label;
   }
 
-  async function handleUninstallRuntime(row: StorageRuntimeEntry) {
-    if (locked || !row.removable || row.modelCount > 0) return;
-    uninstalling = row.id;
+  async function confirmDelete() {
+    const entry = deleteTarget;
+    if (!entry || locked) return;
+    if ("id" in entry && (!entry.removable || entry.modelCount > 0)) return;
+    deleting = true;
     busyError = null;
     try {
-      if (row.id === "whisper") {
-        await desktopRpc.uninstallWhisperBinary();
-        toast.success("whisper.cpp uninstalled");
-      } else if (row.id === "bsroformer") {
-        await desktopRpc.uninstallBsRoformerBinary();
-        toast.success("BSRoformer.cpp uninstalled");
-      } else if (row.id === "crispasr") {
-        await desktopRpc.uninstallCrispAsrBinary();
-        toast.success("CrispASR uninstalled");
-      }
-      status = await desktopRpc.getStorageStatus();
+      if ("filePath" in entry) {
+        status = await desktopRpc.deleteStoredModel({ filePath: entry.filePath });
+      } else if (entry.id === "whisper") await desktopRpc.uninstallWhisperBinary();
+      else if (entry.id === "bsroformer") await desktopRpc.uninstallBsRoformerBinary();
+      else if (entry.id === "crispasr") await desktopRpc.uninstallCrispAsrBinary();
+      else return;
+      deleteTarget = null;
+      toast.success(`Deleted ${itemName(entry)}`);
+      if ("id" in entry) await refresh();
       onStorageChanged();
     } catch (err) {
       const msg = errorMessage(err);
       busyError = msg;
       toast.error(msg);
     } finally {
-      uninstalling = null;
+      deleting = false;
     }
   }
 
@@ -139,7 +117,7 @@
     <Button
       variant="outline"
       size="sm"
-      disabled={!isDesktopRuntime || loading || Boolean(deletingPath) || Boolean(uninstalling)}
+      disabled={!isDesktopRuntime || loading || deleting}
       onclick={() => void refresh()}
     >
       <HugeiconsIcon icon={Refresh01Icon} size={14} />
@@ -174,8 +152,7 @@
 
   {#if busy}
     <p class="text-muted-foreground text-xs">
-      Finish or cancel active jobs, downloads, or builds before deleting models or uninstalling
-      runtimes.
+      Finish or cancel active jobs, downloads, or builds before deleting models or runtimes.
     </p>
   {/if}
 
@@ -231,10 +208,10 @@
                 variant="outline"
                 size="sm"
                 disabled={locked}
-                onclick={() => (confirmModel = entry)}
+                onclick={() => (deleteTarget = entry)}
               >
                 <HugeiconsIcon icon={Delete02Icon} size={14} />
-                {deletingPath === entry.filePath ? "Deleting…" : "Delete"}
+                {deleting && deleteTarget === entry ? "Deleting…" : "Delete"}
               </Button>
             </div>
           </div>
@@ -247,8 +224,7 @@
     <div class="space-y-0.5">
       <h2 class="text-foreground text-sm font-medium">Runtimes</h2>
       <p class="text-muted-foreground text-xs">
-        Manage optional runtimes downloaded by PostKit. Delete all listed models for a runtime
-        before uninstalling it.
+        You can delete a runtime downloaded by PostKit once no models depend on it.
       </p>
     </div>
 
@@ -260,8 +236,7 @@
       <div class="divide-border/70 divide-y">
         {#each installedRuntimes as row (row.id)}
           {const rowSource = $derived(formatSourceLabel(row.source))}
-          {const uninstallBlocked = $derived(row.modelCount > 0)}
-          {const rowDisabled = $derived(locked || !row.removable || uninstallBlocked)}
+          {const inUse = $derived(row.modelCount > 0)}
           <div class="flex flex-col gap-1.5 py-3 first:pt-0 last:pb-0">
             <div class="flex items-center justify-between gap-3">
               <div class="min-w-0 flex-1 space-y-0.5">
@@ -284,11 +259,11 @@
                   variant="outline"
                   size="sm"
                   class="shrink-0"
-                  disabled={rowDisabled}
-                  onclick={() => void handleUninstallRuntime(row)}
+                  disabled={locked || inUse}
+                  onclick={() => (deleteTarget = row)}
                 >
                   <HugeiconsIcon icon={Delete02Icon} size={14} />
-                  {uninstalling === row.id ? "Uninstalling…" : "Uninstall"}
+                  {deleting && deleteTarget === row ? "Deleting…" : "Delete"}
                 </Button>
               {:else if row.source === "managed"}
                 <span class="text-muted-foreground shrink-0 text-xs">Managed</span>
@@ -299,11 +274,11 @@
               {/if}
             </div>
 
-            {#if row.installed && row.removable && uninstallBlocked}
+            {#if row.installed && row.removable && inUse}
               <p class="text-muted-foreground text-[11px]">
                 {row.modelCount === 1
-                  ? "Delete the downloaded model first to uninstall."
-                  : `Delete the ${row.modelCount} downloaded models first to uninstall.`}
+                  ? "Delete the model that uses this runtime first."
+                  : `Delete the ${row.modelCount} models that use this runtime first.`}
               </p>
             {/if}
           </div>
@@ -314,48 +289,42 @@
 </div>
 
 <Dialog.Root
-  open={Boolean(confirmModel)}
+  open={Boolean(deleteTarget)}
   onOpenChange={(open) => {
-    if (!open && !deletingPath) confirmModel = null;
+    if (!open && !deleting) deleteTarget = null;
   }}
 >
   <Dialog.Content
     class="w-[calc(100%-2rem)] max-w-sm"
-    showCloseButton={!deletingPath}
+    showCloseButton={!deleting}
     onEscapeKeydown={(e) => {
-      if (deletingPath) e.preventDefault();
+      if (deleting) e.preventDefault();
     }}
     onInteractOutside={(e) => {
-      if (deletingPath) e.preventDefault();
+      if (deleting) e.preventDefault();
     }}
   >
-    {#if confirmModel}
+    {#if deleteTarget}
       <Dialog.Header>
-        <Dialog.Title>Delete {confirmModel.isDirectory ? "folder" : "model"}?</Dialog.Title>
+        <Dialog.Title>
+          Delete {"id" in deleteTarget ? "runtime" : deleteTarget.isDirectory ? "folder" : "model"}?
+        </Dialog.Title>
         <Dialog.Description>
-          Remove <span class="text-foreground font-medium">{confirmModel.label}</span>
-          ({formatBytes(confirmModel.sizeBytes)}) from disk.
-          {#if confirmModel.known}
-            You can re-download it anytime.
-          {:else}
+          Remove <span class="text-foreground font-medium">{itemName(deleteTarget)}</span>
+          ({formatBytes(deleteTarget.sizeBytes)}) from disk.
+          {#if "known" in deleteTarget && !deleteTarget.known}
             This file is no longer listed in PostKit and will be permanently deleted.
+          {:else}
+            You can download it again anytime.
           {/if}
         </Dialog.Description>
       </Dialog.Header>
       <Dialog.Footer>
-        <Button
-          variant="outline"
-          disabled={Boolean(deletingPath)}
-          onclick={() => (confirmModel = null)}
-        >
+        <Button variant="outline" disabled={deleting} onclick={() => (deleteTarget = null)}>
           Cancel
         </Button>
-        <Button
-          variant="destructive"
-          disabled={locked}
-          onclick={() => void handleDeleteModel(confirmModel!)}
-        >
-          {deletingPath ? "Deleting…" : "Delete"}
+        <Button variant="destructive" disabled={locked} onclick={confirmDelete}>
+          {deleting ? "Deleting…" : "Delete"}
         </Button>
       </Dialog.Footer>
     {/if}

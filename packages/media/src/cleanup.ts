@@ -9,6 +9,7 @@ import {
   createDownloadAbortError,
   downloadToFile,
   extractRuntimeArchive,
+  hasExpectedFileSize,
   isDownloadAbortError,
 } from "./download.js";
 import { ConversionError, type ProbeError, type ToolchainError } from "./errors.js";
@@ -382,12 +383,18 @@ function buildCleanupDeviceOptions(
   return { devices, defaultDevice: "auto" };
 }
 
+async function isCleanupModelInstalled(spec: CleanupModelSpec, filePath: string): Promise<boolean> {
+  // On a platform without a pinned DeepFilterNet download, preserve manual builds.
+  if (spec.id === "deepfilternet3" && !spec.url) return isRunnableBinary(filePath);
+  return hasExpectedFileSize(filePath, spec.sizeBytes);
+}
+
 async function listCleanupModels(): Promise<CleanupModelInfo[]> {
   const modelsDir = resolveCleanupModelsDir();
   return Promise.all(
     CLEANUP_MODELS.map(async (spec) => {
       const filePath = join(modelsDir, spec.fileName);
-      const installed = await fileExistsWithSize(filePath, Math.min(1024 * 1024, spec.sizeBytes));
+      const installed = await isCleanupModelInstalled(spec, filePath);
       return { ...spec, installed, filePath };
     }),
   );
@@ -567,9 +574,7 @@ export const downloadCleanupModel = (
     }
 
     const destPath = join(resolveCleanupModelsDir(), spec.fileName);
-    const exists = yield* Effect.promise(() =>
-      fileExistsWithSize(destPath, Math.min(1024 * 1024, spec.sizeBytes)),
-    );
+    const exists = yield* Effect.promise(() => isCleanupModelInstalled(spec, destPath));
     if (exists) {
       return yield* getAudioCleanupStatus();
     }
@@ -631,21 +636,18 @@ export const uninstallCrispAsrBinary = (): Effect.Effect<AudioCleanupStatus, Con
   Effect.gen(function* () {
     const sidonSpec = CLEANUP_MODELS.find((m) => m.id === "sidon-v0.1-q8_0")!;
     const sidonInstalled = yield* Effect.promise(() =>
-      fileExistsWithSize(
-        join(resolveCleanupModelsDir(), sidonSpec.fileName),
-        Math.min(1024 * 1024, sidonSpec.sizeBytes),
-      ),
+      hasExpectedFileSize(join(resolveCleanupModelsDir(), sidonSpec.fileName), sidonSpec.sizeBytes),
     );
     if (sidonInstalled) {
       return yield* new ConversionError({
-        message: "Delete the downloaded Sidon v0.1 q8_0 model first before uninstalling CrispASR.",
+        message: "Delete the Sidon v0.1 q8_0 model before deleting CrispASR.",
       });
     }
     yield* Effect.tryPromise({
       try: () => rm(resolveCrispAsrRuntimeDir(), { recursive: true, force: true }),
       catch: (cause) =>
         new ConversionError({
-          message: cause instanceof Error ? cause.message : "Failed uninstalling CrispASR",
+          message: cause instanceof Error ? cause.message : "Could not delete CrispASR.",
           cause,
         }),
     });
@@ -743,9 +745,7 @@ export const cleanupMedia = (
       }
 
       const modelPath = join(resolveCleanupModelsDir(), spec.fileName);
-      const installed = yield* Effect.promise(() =>
-        fileExistsWithSize(modelPath, Math.min(1024 * 1024, spec.sizeBytes)),
-      );
+      const installed = yield* Effect.promise(() => isCleanupModelInstalled(spec, modelPath));
       if (!installed) {
         return yield* new ConversionError({
           message: `${spec.label} is not downloaded. Download it in Audio Cleanup first.`,

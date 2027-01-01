@@ -3,12 +3,13 @@ import { chmodSync, readFileSync, renameSync, rmSync, writeFileSync } from "node
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 
-import type {
-  PostkitRequestParams,
-  PremiereDestination,
-  PremiereHandoff,
-  PremiereProject,
-  PremiereStatus,
+import {
+  type PostkitRequestParams,
+  PREMIERE_SELECTION_UPDATE,
+  type PremiereDestination,
+  type PremiereHandoff,
+  type PremiereProject,
+  type PremiereStatus,
 } from "@postkit/media/rpc";
 
 import { checkMediaFile, premiereFiles } from "./premiere-output.js";
@@ -46,12 +47,13 @@ type ExportRequest = {
   outputPath: string;
   presetPath: string;
   scope?: "timeline" | "selected";
+  selectionFingerprint?: string;
 };
 
 interface PendingRequest {
   request: ImportRequest | ExportRequest;
   delivered: boolean;
-  finish: (error?: string) => void;
+  finish: (error?: string, warning?: string, confirmed?: boolean) => void;
 }
 
 interface BridgeOptions {
@@ -65,7 +67,12 @@ interface BridgeOptions {
       busy: boolean;
       message: string;
     };
-    start: (id: string, projectId: string, sequenceId: string) => void;
+    start: (
+      id: string,
+      projectId: string,
+      sequenceId: string,
+      selectionFingerprint?: string,
+    ) => void;
   };
 }
 
@@ -105,6 +112,16 @@ function tokensEqual(provided: string | undefined, expected: string): boolean {
   return timingSafeEqual(actualBuf, expectedBuf);
 }
 
+// A delivered export can still be writing even if the desktop loses its reply.
+// Its scratch directory must not be deleted until the host confirms it is done.
+export class PremiereExportUnconfirmedError extends Error {}
+
+export class PremiereExportCancelledError extends Error {
+  constructor(readonly warning?: string) {
+    super("Workflow cancelled.");
+  }
+}
+
 export class PremiereBridge {
   private servers: Server[] = [];
   private pairing?: Pairing;
@@ -113,6 +130,8 @@ export class PremiereBridge {
   private supportsTimeline = false;
   private supportsWorkflows = false;
   private sequence: PremiereProject | null = null;
+  private supportsSelectionFingerprint = false;
+  private selectionFingerprint?: string;
   private expiry?: ReturnType<typeof setTimeout>;
   private handoff?: { id: string; finish: (result: HandoffResult) => void };
   private pending = new Map<string, PendingRequest>();
@@ -127,6 +146,8 @@ export class PremiereBridge {
       supportsTimeline: this.supportsTimeline,
       supportsWorkflows: this.supportsWorkflows,
       sequence: this.sequence,
+      supportsSelectionFingerprint: this.supportsSelectionFingerprint,
+      selectionFingerprint: this.selectionFingerprint,
       connected: Boolean(this.expiry),
       project: this.project,
       error: this.error,
@@ -234,6 +255,8 @@ export class PremiereBridge {
     this.supportsTimeline = false;
     this.supportsWorkflows = false;
     this.sequence = null;
+    this.supportsSelectionFingerprint = false;
+    this.selectionFingerprint = undefined;
     for (const entry of this.pending.values()) {
       // Premiere can be busy indexing files and pause its polls during an import.
       if (keepDelivered && entry.delivered) continue;
@@ -260,6 +283,8 @@ export class PremiereBridge {
     supportsTimeline: boolean,
     supportsWorkflows: boolean,
     sequence: PremiereProject | null,
+    supportsSelectionFingerprint: boolean,
+    selectionFingerprint?: string,
   ) {
     const pairing = this.pairing;
     const pluginVersion = isPluginVersion(reportedVersion)
@@ -272,6 +297,8 @@ export class PremiereBridge {
       this.supportsWorkflows !== supportsWorkflows ||
       this.sequence?.id !== sequence?.id ||
       this.sequence?.name !== sequence?.name ||
+      this.supportsSelectionFingerprint !== supportsSelectionFingerprint ||
+      this.selectionFingerprint !== selectionFingerprint ||
       !this.expiry ||
       this.project?.id !== project?.id ||
       this.project?.name !== project?.name;
@@ -282,6 +309,8 @@ export class PremiereBridge {
     this.supportsTimeline = supportsTimeline;
     this.supportsWorkflows = supportsWorkflows;
     this.sequence = sequence;
+    this.supportsSelectionFingerprint = supportsSelectionFingerprint;
+    this.selectionFingerprint = supportsSelectionFingerprint ? selectionFingerprint : undefined;
     this.armExpiry();
     if (changed) this.options.onStatus(this.status);
 
@@ -294,6 +323,10 @@ export class PremiereBridge {
       }
       // Older panels silently ignore extra fields. Never let one acknowledge a timeline edit.
       if ("kind" in entry.request) {
+        if (entry.request.scope === "selected" && !supportsSelectionFingerprint) {
+          entry.finish(PREMIERE_SELECTION_UPDATE);
+          continue;
+        }
         if (!supportsWorkflows || sequence?.id !== entry.request.sequenceId) {
           entry.finish(
             "The active Premiere Pro sequence or panel changed. Run the workflow again.",
@@ -323,7 +356,7 @@ export class PremiereBridge {
     if (this.project?.id !== projectId) throw new Error("The active Premiere Pro project changed.");
     const insert = timeline === true && !("outputPaths" in output);
     if (insert && !this.supportsTimeline) throw new Error(timelineUpdate);
-    return this.queue({
+    await this.queue({
       id: randomUUID(),
       projectId,
       filePaths,
@@ -338,7 +371,7 @@ export class PremiereBridge {
     }
     await Promise.all(filePaths.map(checkMediaFile));
     if (this.project?.id !== projectId) throw new Error("The active Premiere Pro project changed.");
-    return this.queue({ id: randomUUID(), projectId, filePaths, destination });
+    await this.queue({ id: randomUUID(), projectId, filePaths, destination });
   }
 
   async exportAudio(request: Omit<ExportRequest, "kind" | "id">, signal: AbortSignal) {
@@ -349,21 +382,37 @@ export class PremiereBridge {
     ) {
       throw new Error("Connect the updated Premiere panel and open the original sequence.");
     }
+    if (request.scope === "selected") {
+      if (!this.supportsSelectionFingerprint) throw new Error(PREMIERE_SELECTION_UPDATE);
+      if (!request.selectionFingerprint) throw new Error("Select audio clips before exporting.");
+    }
     signal.throwIfAborted();
     return this.queue({ ...request, id: randomUUID(), kind: "export" }, signal);
   }
 
-  private queue(request: ImportRequest | ExportRequest, signal?: AbortSignal): Promise<void> {
+  private queue(
+    request: ImportRequest | ExportRequest,
+    signal?: AbortSignal,
+  ): Promise<string | undefined> {
     const { id } = request;
     const exporting = "kind" in request;
     return new Promise((resolve, reject) => {
-      const cancel = () => finish("Workflow cancelled.");
-      const finish = (error?: string) => {
+      const cancel = () => {
+        // Once delivered, Premiere owns the export. Wait for acknowledgement
+        // before letting the workflow remove its scratch directory.
+        if (!exporting || !this.pending.get(id)?.delivered) finish("Workflow cancelled.");
+      };
+      const finish = (error?: string, warning?: string, confirmed = false) => {
         clearTimeout(timeout);
         signal?.removeEventListener("abort", cancel);
+        const delivered = this.pending.get(id)?.delivered;
         this.pending.delete(id);
-        if (error) reject(new Error(error));
-        else resolve();
+        if (exporting && delivered && !confirmed) {
+          reject(new PremiereExportUnconfirmedError(error || "Premiere export not confirmed."));
+        } else if (signal?.aborted)
+          reject(new PremiereExportCancelledError(warning ?? (confirmed ? error : undefined)));
+        else if (error) reject(new Error(error));
+        else resolve(warning);
       };
       const timeout = setTimeout(
         () => {
@@ -453,6 +502,8 @@ export class PremiereBridge {
               body.supportsTimeline === true,
               body.supportsWorkflows === true,
               body.supportsWorkflows === true && body.sequence ? readProject(body.sequence) : null,
+              body.supportsSelectionFingerprint === true,
+              typeof body.selectionFingerprint === "string" ? body.selectionFingerprint : undefined,
             ),
             handoffTools: body.pluginVersion ? HANDOFF_TOOLS : undefined,
             workflows:
@@ -470,7 +521,12 @@ export class PremiereBridge {
           ) {
             throw new Error("Check the active project and sequence before running the workflow.");
           }
-          this.options.workflows.start(body.id, this.project.id, this.sequence.id);
+          this.options.workflows.start(
+            body.id,
+            this.project.id,
+            this.sequence.id,
+            typeof body.selectionFingerprint === "string" ? body.selectionFingerprint : undefined,
+          );
           return reply(200, { ok: true });
         }
         case "/v1/send":
@@ -481,8 +537,14 @@ export class PremiereBridge {
             return reply(404, { error: "Request is no longer pending." });
           if (body.error !== undefined && typeof body.error !== "string")
             throw new Error("Invalid result.");
+          if (
+            body.warning !== undefined &&
+            (typeof body.warning !== "string" || body.warning.length > 2048)
+          ) {
+            throw new Error("Invalid result warning.");
+          }
           if ("kind" in entry.request) this.armExpiry();
-          entry.finish(body.error);
+          entry.finish(body.error, body.warning, true);
           return reply(200, { ok: true });
         }
         default:

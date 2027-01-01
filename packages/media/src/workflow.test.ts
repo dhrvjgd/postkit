@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -9,7 +9,7 @@ import { CLEANUP_MODELS } from "./cleanup.js";
 import { probeMedia } from "./probe.js";
 import { runProcess } from "./process.js";
 import { SEPARATION_MODELS } from "./separate.js";
-import { testCli } from "./test-cli.js";
+import { testCli, testModelFile } from "./test-cli.js";
 import { ToolchainLive } from "./toolchain.js";
 import { resolveWhisperModelsDir, WHISPER_MODELS } from "./transcribe.js";
 import type { MediaInfo, TranscribeStatus, VocalSeparatorStatus } from "./types.js";
@@ -372,7 +372,7 @@ describe("local audio workflows", () => {
       );
       await mkdir(resolveWhisperModelsDir(), { recursive: true });
       const model = WHISPER_MODELS.find((spec) => spec.id === transcribe.modelId)!;
-      await writeFile(join(resolveWhisperModelsDir(), model.fileName), Buffer.alloc(1048576));
+      await testModelFile(join(resolveWhisperModelsDir(), model.fileName), model.sizeBytes);
       const step = { ...transcribe, format: "json" } as const;
       for (const [name, workflow, filePaths, source] of [
         ["single", recipe([denoise, step]), [paths[0]!], { inputPath: paths[0] }],

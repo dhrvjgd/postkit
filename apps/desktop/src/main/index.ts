@@ -1150,7 +1150,8 @@ if (!hasSingleInstanceLock) {
       onStatus: (status) => sendEvent("premiereStatus", status),
       workflows: {
         panel: () => workflows.panel(),
-        start: (id, projectId, sequenceId) => workflows.startSaved(id, projectId, sequenceId),
+        start: (id, projectId, sequenceId, selectionFingerprint) =>
+          workflows.startSaved(id, projectId, sequenceId, selectionFingerprint),
       },
       onHandoff: (handoff) => {
         if (!mainWindow || mainWindow.isDestroyed()) createWindow();

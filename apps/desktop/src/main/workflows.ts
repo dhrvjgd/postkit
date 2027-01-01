@@ -20,7 +20,11 @@ import {
 import { Effect } from "effect";
 
 import { checkMediaFile } from "./premiere-output.js";
-import type { PremiereBridge } from "./premiere.js";
+import {
+  type PremiereBridge,
+  PremiereExportCancelledError,
+  PremiereExportUnconfirmedError,
+} from "./premiere.js";
 
 interface Options {
   config: string;
@@ -117,6 +121,7 @@ export class Workflows {
   private run: WorkflowRun | null = null;
   private controller?: AbortController;
   private timelineRun = false;
+  private awaitingPremiereExport = false;
   private task?: Promise<void>;
 
   constructor(private options: Options) {
@@ -190,10 +195,10 @@ export class Workflows {
     };
   }
 
-  startSaved(id: string, projectId: string, sequenceId: string) {
+  startSaved(id: string, projectId: string, sequenceId: string, selectionFingerprint?: string) {
     const workflow = this.saved.find((item) => item.id === id && item.source === "timeline");
     if (!workflow) throw new Error("This timeline workflow is no longer available.");
-    this.start({ workflow, projectId, sequenceId, filePaths: [] });
+    this.start({ workflow, projectId, sequenceId, selectionFingerprint, filePaths: [] });
   }
 
   private update(patch: Partial<WorkflowRun>) {
@@ -227,6 +232,14 @@ export class Workflows {
     if (timeline) {
       if (!status.supportsWorkflows || !sequenceId || sequenceId !== status.sequence?.id) {
         throw new Error("Open the original sequence and connect the updated PostKit panel.");
+      }
+      if (timelineExportScope(workflow) === "selected") {
+        if (!status.supportsSelectionFingerprint)
+          throw new Error("Update the Premiere panel before exporting selected clips.");
+        if (!input.selectionFingerprint)
+          throw new Error(
+            "Select audio clips and wait for the updated PostKit panel to report the selection.",
+          );
       }
     } else if (
       !Array.isArray(filePaths) ||
@@ -268,7 +281,12 @@ export class Workflows {
       this.run?.phase === "importing"
     )
       return;
-    this.update({ phase: "cancelling", message: "Cancelling…" });
+    this.update({
+      phase: "cancelling",
+      message: this.awaitingPremiereExport
+        ? "Cancelling… If Premiere is rendering, cancel the export there."
+        : "Cancelling…",
+    });
     this.controller.abort();
   }
 
@@ -280,6 +298,7 @@ export class Workflows {
     let scratch: string | undefined;
     const outputs: string[] = [];
     let completion: Partial<WorkflowRun>;
+    let preserveScratch = false;
     try {
       await checkWorkflowSetup(workflow, signal);
       signal.throwIfAborted();
@@ -300,16 +319,20 @@ export class Workflows {
         const outputPath = join(scratch, "timeline.wav");
         const scope = timelineExportScope(workflow);
         this.update({ message: "Rendering timeline audio in Premiere Pro…" });
-        await premiere.exportAudio(
+        this.awaitingPremiereExport = true;
+        const warning = await premiere.exportAudio(
           {
             projectId: projectId!,
             sequenceId: sequenceId!,
             outputPath,
             presetPath,
             scope,
+            ...(scope === "selected" ? { selectionFingerprint: input.selectionFingerprint } : {}),
           },
           signal,
         );
+        this.awaitingPremiereExport = false;
+        if (warning) this.update({ warning });
         filePaths = [outputPath];
         await checkMediaFile(outputPath);
         signal.throwIfAborted();
@@ -342,13 +365,21 @@ export class Workflows {
       }
       completion = { phase: "completed", message: "Workflow complete", percent: 100 };
     } catch (error) {
+      preserveScratch = error instanceof PremiereExportUnconfirmedError;
       const message = error instanceof Error ? error.message : String(error);
+      if (preserveScratch && scratch)
+        this.update({
+          warning: `Premiere export was not confirmed. The temporary folder was retained: ${scratch}. Remove it after Premiere stops rendering.`,
+        });
+      if (error instanceof PremiereExportCancelledError && error.warning)
+        this.update({ warning: error.warning });
       const presetRequiredFor = timeline && /preset/i.test(message) ? workflow.id : undefined;
       completion = signal.aborted
         ? { phase: "cancelled", message: "Workflow cancelled" }
         : { phase: "failed", presetRequiredFor, message };
     } finally {
-      if (scratch)
+      this.awaitingPremiereExport = false;
+      if (scratch && !preserveScratch)
         await rm(scratch, { recursive: true, force: true, maxRetries: 3 }).catch(() => {});
     }
     this.controller = undefined;

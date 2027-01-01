@@ -56,6 +56,8 @@ export interface PremiereStatus {
   pluginVersion?: string;
   supportsTimeline?: boolean;
   supportsWorkflows?: boolean;
+  supportsSelectionFingerprint?: boolean;
+  selectionFingerprint?: string;
   sequence?: { id: string; name: string } | null;
   enabled: boolean;
   paired: boolean;

@@ -101,7 +101,19 @@
   const current = $derived(saved.find((w) => w.id === recipe.id));
   const dirty = $derived(Boolean(original) && JSON.stringify(recipe) !== original);
   const issue = $derived(workflowIssue(recipe));
-  const inputIssue = $derived(timeline ? null : workflowInputIssue(recipe, files));
+  const selectedScope = $derived(
+    timeline &&
+      recipe.steps.some(
+        (step) => step.type === "combine" && (step.premiereScope ?? "selected") === "selected",
+      ),
+  );
+  const inputIssue = $derived(
+    timeline
+      ? selectedScope && !premiere.status.selectionFingerprint
+        ? "Select audible timeline clips and wait for the Premiere panel to refresh."
+        : null
+      : workflowInputIssue(recipe, files),
+  );
   const stepTypes = Object.keys(library) as StepType[];
   const stepOptions = $derived(
     stepTypes.map((type) => ({
@@ -131,11 +143,13 @@
         ? "Connect the PostKit panel in Premiere Pro."
         : timeline && !status.supportsWorkflows
           ? "Update the Premiere plugin to v1.2.0 or later."
-          : !status.project
-            ? "Open a project in Premiere Pro."
-            : timeline && !status.sequence
-              ? "Open a sequence in Premiere Pro."
-              : null;
+          : selectedScope && !status.supportsSelectionFingerprint
+            ? "Update the Premiere panel to run selected-clip workflows."
+            : !status.project
+              ? "Open a project in Premiere Pro."
+              : timeline && !status.sequence
+                ? "Open a sequence in Premiere Pro."
+                : null;
       if (message) return { message, link: "Settings", open: () => onSetup("premiere") };
     }
     const problem = workflowSetupIssue(recipe, {
@@ -330,6 +344,7 @@
         filePaths: timeline ? [] : files.map((file) => file.filePath),
         projectId: premiere.status.project?.id,
         sequenceId: timeline ? premiere.status.sequence?.id : undefined,
+        selectionFingerprint: timeline ? premiere.status.selectionFingerprint : undefined,
       });
     });
   }
@@ -466,6 +481,9 @@
       >
         {run.message}
       </p>
+      {#if run.warning}
+        <p role="alert" class="wrap-anywhere text-amber-600 dark:text-amber-400">{run.warning}</p>
+      {/if}
       {#if running}
         <div class="bg-muted h-1.5 overflow-hidden rounded-full">
           <div

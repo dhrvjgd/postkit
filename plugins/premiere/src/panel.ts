@@ -198,7 +198,7 @@ interface PanelWorkflows {
 }
 
 async function refreshWorkflowSelection(current: Session) {
-  if (!current.workflows?.items.some((item) => item.selectionOnly)) return;
+  if (!current.timeline.current) return;
   await current.timeline.refresh();
   if (current === session) renderWorkflows(current);
 }
@@ -261,12 +261,16 @@ function renderWorkflows(current: Session) {
       renderSelection(current.selection);
       renderWorkflows(current);
       try {
-        await current.timeline.checkStart(timeline, Boolean(item.selectionOnly));
+        const selectionFingerprint = await current.timeline.checkStart(
+          timeline,
+          Boolean(item.selectionOnly),
+        );
         if (current !== session) return;
         await post(current.key, "workflow", {
           id: item.id,
           projectId: timeline.projectId,
           sequenceId: timeline.sequence.id,
+          selectionFingerprint,
         });
         if (current === session) message("Workflow started in PostKit.");
       } catch (error) {
@@ -285,12 +289,12 @@ function renderWorkflows(current: Session) {
 
 async function receive(current: Session, request: ImportRequest | ExportRequest): Promise<void> {
   const { id } = request;
-  const result: { id: string; error?: string } = { id };
+  const result: { id: string; error?: string; warning?: string } = { id };
   try {
     if ("kind" in request) {
       message("Rendering timeline audio…");
-      await exportTimelineAudio(current.ppro, request, () => current === session);
-      if (current === session) message("Timeline audio rendered.");
+      result.warning = await exportTimelineAudio(current.ppro, request, () => current === session);
+      if (current === session) message(result.warning || "Timeline audio rendered.");
     } else {
       await importOutputs(current.ppro, request, () => current === session);
       if (current === session) {
@@ -337,6 +341,11 @@ async function poll(current: Session): Promise<void> {
     const supportsWorkflows = Boolean(current.ppro.EncoderManager?.getManager);
     const sequence = supportsWorkflows ? await activeSequenceInfo(active) : null;
     if (current !== session) return;
+    const selection = current.timeline.current;
+    const selectionFingerprint =
+      selection?.projectId === project?.id && selection?.sequence.id === sequence?.id
+        ? selection?.selectionFingerprint
+        : undefined;
     const {
       request,
       workflows,
@@ -349,7 +358,9 @@ async function poll(current: Session): Promise<void> {
       project,
       pluginVersion: versions.plugin,
       supportsTimeline: true,
-      ...(supportsWorkflows ? { supportsWorkflows, sequence } : {}),
+      ...(supportsWorkflows
+        ? { supportsWorkflows, supportsSelectionFingerprint: true, sequence, selectionFingerprint }
+        : {}),
     });
     if (current !== session) return;
     if (!current.connected || current.projectId !== project?.id) {

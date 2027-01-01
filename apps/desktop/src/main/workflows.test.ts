@@ -12,7 +12,14 @@ import { findWavPreset, Workflows } from "./workflows.js";
 
 const project = { id: "project", name: "Test.prproj" };
 const sequence = { id: "one", name: "Edited cut" };
-const report = { project, sequence, supportsWorkflows: true, pluginVersion: "1.2.0" };
+const report = {
+  project,
+  sequence,
+  supportsWorkflows: true,
+  pluginVersion: "1.2.0",
+  supportsSelectionFingerprint: true,
+  selectionFingerprint: "selection-A",
+};
 const start = { id: "audio", projectId: project.id, sequenceId: sequence.id };
 let dir: string;
 let bridge: PremiereBridge;
@@ -91,7 +98,8 @@ beforeEach(async () => {
     onHandoff: () => {},
     workflows: {
       panel: () => workflows.panel(),
-      start: (id, projectId, sequenceId) => workflows.startSaved(id, projectId, sequenceId),
+      start: (id, projectId, sequenceId, selectionFingerprint) =>
+        workflows.startSaved(id, projectId, sequenceId, selectionFingerprint),
     },
   });
   restore();
@@ -145,15 +153,20 @@ test("timeline Combine with selected scope requests a selected export", async ()
   workflows.save(selectedRecipe);
   await post("poll", report);
   const done = completed();
-  workflows.startSaved(selectedRecipe.id, project.id, sequence.id);
+  expect(() => workflows.startSaved(selectedRecipe.id, project.id, sequence.id)).toThrow(
+    "Select audio clips",
+  );
+  workflows.startSaved(selectedRecipe.id, project.id, sequence.id, report.selectionFingerprint);
   const request = await nextRequest();
   expect(request).toMatchObject({
     kind: "export",
     scope: "selected",
+    selectionFingerprint: report.selectionFingerprint,
     projectId: project.id,
     sequenceId: sequence.id,
   });
   workflows.cancel();
+  await post("result", { id: request.id });
   expect((await done).phase).toBe("cancelled");
 });
 
@@ -264,16 +277,34 @@ test("a switched sequence or a legacy panel cannot receive a pending export", as
   }
 });
 
-test("cancellation withdraws a pending export and ignores late acknowledgements", async () => {
+test("cancellation keeps a delivered export pending and its scratch alive until acknowledgement", async () => {
   workflows.save(recipe);
   await post("poll", report);
   const done = completed();
   workflows.startSaved(start.id, start.projectId, start.sequenceId);
   const request = await nextRequest();
   workflows.cancel();
+  expect(workflows.state.run?.phase).toBe("cancelling");
+  expect(workflows.busy).toBe(true);
+  expect((await stat(dirname(request.outputPath))).isDirectory()).toBe(true);
+  expect((await post("result", { id: request.id })).ok).toBe(true);
   expect((await done).phase).toBe("cancelled");
-  expect((await post("result", { id: request.id })).error).toContain("no longer pending");
   expect(await stat(dirname(request.outputPath)).catch(() => null)).toBeNull();
+});
+
+test("closing the bridge with a delivered export preserves the unconfirmed host scratch", async () => {
+  workflows.save(recipe);
+  await post("poll", report);
+  const done = completed();
+  workflows.startSaved(start.id, start.projectId, start.sequenceId);
+  const request = await nextRequest();
+  workflows.cancel();
+  bridge.close();
+  const result = await done;
+  expect(result.phase).toBe("cancelled");
+  expect(result.warning).toContain("temporary folder was retained");
+  expect((await stat(dirname(request.outputPath))).isDirectory()).toBe(true);
+  await rm(dirname(request.outputPath), { recursive: true, force: true });
 });
 
 test("a failed return preserves the output for a manual import", async () => {
@@ -476,4 +507,28 @@ test("a failed status subscriber cannot block workflow startup or completion", a
   }
   expect(throwingWorkflows.busy).toBe(false);
   expect(throwingWorkflows.state.run?.phase).toBe("completed");
+});
+
+test("a selected workflow is rejected when an older panel might ignore its selection snapshot", async () => {
+  const selected = {
+    ...recipe,
+    steps: [{ type: "combine", mode: "append", premiereScope: "selected" }],
+  } as Workflow;
+  workflows.save(selected);
+  await post("poll", { ...report, supportsSelectionFingerprint: false });
+  expect(() => workflows.startSaved(selected.id, project.id, sequence.id, "selection-A")).toThrow(
+    "Update the Premiere panel",
+  );
+  expect(workflows.busy).toBe(false);
+});
+
+test("a delivered clone cleanup warning survives cancellation", async () => {
+  workflows.save(recipe);
+  await post("poll", report);
+  const done = completed();
+  workflows.startSaved(start.id, start.projectId, start.sequenceId);
+  const request = await nextRequest();
+  workflows.cancel();
+  await post("result", { id: request.id, warning: "Check temporary sequence." });
+  expect((await done).warning).toBe("Check temporary sequence.");
 });

@@ -363,12 +363,51 @@ export interface ExportRequest {
   outputPath: string;
   presetPath: string;
   scope?: "timeline" | "selected";
+  selectionFingerprint?: string;
 }
 
 interface SelectedAudioClip {
   trackIndex: number;
   start: TickTime;
   end: TickTime;
+  sourceId?: string;
+  sourceIn?: TickTime;
+  sourceOut?: TickTime;
+}
+
+async function selectedAudioClip(
+  item: AudioClipTrackItem,
+  trackIndex: number,
+): Promise<SelectedAudioClip> {
+  const [start, end, source, sourceIn, sourceOut] = await Promise.all([
+    item.getStartTime(),
+    item.getEndTime(),
+    item.getProjectItem?.().catch(() => null),
+    item.getInPoint?.().catch(() => undefined),
+    item.getOutPoint?.().catch(() => undefined),
+  ]);
+  return { trackIndex, start, end, sourceId: source?.getId()?.toString(), sourceIn, sourceOut };
+}
+
+// Include both sequence and source ranges; replacing a take at the same time must
+// invalidate the snapshot too. Sorting makes selection enumeration order irrelevant.
+export function audioSelectionFingerprint(clips: readonly SelectedAudioClip[]): string | undefined {
+  if (!clips.length) return undefined;
+  const time = (value?: TickTime) => value?.ticks || value?.seconds;
+  return JSON.stringify(
+    clips
+      .map((clip) =>
+        JSON.stringify([
+          clip.trackIndex,
+          time(clip.start),
+          time(clip.end),
+          clip.sourceId,
+          time(clip.sourceIn),
+          time(clip.sourceOut),
+        ]),
+      )
+      .sort(),
+  );
 }
 
 export async function getSelectedAudioClips(
@@ -402,8 +441,7 @@ export async function getSelectedAudioClips(
         muted.set(trackIndex, await track.isMuted());
       }
       if (muted.get(trackIndex) || (await item.isDisabled())) continue;
-      const [start, end] = await Promise.all([item.getStartTime(), item.getEndTime()]);
-      audible.push({ trackIndex, start, end });
+      audible.push(await selectedAudioClip(item as AudioClipTrackItem, trackIndex));
     }
     return { totalSelected, audible };
   }
@@ -417,9 +455,7 @@ export async function getSelectedAudioClips(
       if (!(await item.getIsSelected())) continue;
       totalSelected++;
       if (muted || (await item.isDisabled())) continue;
-      const start = await item.getStartTime();
-      const end = await item.getEndTime();
-      audible.push({ trackIndex: t, start, end });
+      audible.push(await selectedAudioClip(item, t));
     }
   }
   return { totalSelected, audible };
@@ -436,10 +472,16 @@ async function exportSelectedAudio(
   outputPath: string,
   presetPath: string,
   connected: () => boolean,
-): Promise<boolean> {
+  selectionFingerprint?: string,
+): Promise<{ ok: boolean; warning?: string }> {
   const { totalSelected, audible } = await getSelectedAudioClips(ppro, sequence);
   if (!totalSelected) throw new Error("Select audio clips on the timeline first.");
   if (!audible.length) throw new Error("Unmute and enable at least one selected audio clip.");
+  if (!selectionFingerprint)
+    throw new Error("Update the PostKit desktop app before exporting selected audio.");
+  if (audioSelectionFingerprint(audible) !== selectionFingerprint) {
+    throw new Error("The selected audio changed. Review the timeline and run again.");
+  }
 
   let minStart = audible[0]!.start;
   let maxEnd = audible[0]!.end;
@@ -482,6 +524,10 @@ async function exportSelectedAudio(
     );
   }
   const clone = created[0]!;
+  let ok = false;
+  let failure: unknown;
+  let warning: string | undefined;
+  const cleanupWarning = `Premiere could not confirm removal of temporary sequence "${clone.name}". Check the project and remove it manually if it remains.`;
 
   try {
     const trackCount = await clone.getAudioTrackCount();
@@ -558,31 +604,42 @@ async function exportSelectedAudio(
       throw new Error("The connection or project changed.");
     }
 
-    return await ppro.EncoderManager.getManager().exportSequence(
+    ok = await ppro.EncoderManager.getManager().exportSequence(
       clone,
       ppro.Constants.ExportType.IMMEDIATELY,
       outputPath,
       presetPath,
       false,
     );
+  } catch (error) {
+    failure = error;
   } finally {
-    const current = await activeSequenceInfo(project);
-    let canDelete = current !== null && current.id !== clone.guid.toString();
-    if (current?.id === clone.guid.toString() && project.setActiveSequence) {
-      try {
-        canDelete = Boolean(await project.setActiveSequence(sequence));
-      } catch {
-        canDelete = false;
+    try {
+      const cloneId = clone.guid.toString();
+      const current = await activeSequenceInfo(project);
+      let canDelete = current !== null && current.id !== cloneId;
+      if (current?.id === cloneId && project.setActiveSequence) {
+        canDelete =
+          Boolean(await project.setActiveSequence(sequence)) &&
+          (await activeSequenceInfo(project))?.id === sequence.guid.toString();
       }
-    }
-    if (canDelete) {
-      try {
-        await project.deleteSequence(clone);
-      } catch {
-        // Avoid masking the original error during cleanup.
+      if (
+        !canDelete ||
+        !(await project.deleteSequence(clone)) ||
+        (await project.getSequences()).some((item) => item.guid.toString() === cloneId)
+      ) {
+        warning = cleanupWarning;
       }
+    } catch {
+      warning = cleanupWarning;
     }
   }
+  if (failure !== undefined) {
+    if (warning)
+      throw new Error(`${failure instanceof Error ? failure.message : String(failure)} ${warning}`);
+    throw failure;
+  }
+  return { ok, warning };
 }
 
 export async function activeSequenceInfo(project: Project | null): Promise<ProjectInfo | null> {
@@ -598,7 +655,7 @@ export async function exportTimelineAudio(
   ppro: premierepro,
   request: ExportRequest,
   connected: () => boolean,
-): Promise<void> {
+): Promise<string | undefined> {
   const { outputPath, presetPath, projectId, sequenceId, scope } = request;
   if (scope !== undefined && scope !== "timeline" && scope !== "selected") {
     throw new Error("Invalid export scope.");
@@ -636,15 +693,31 @@ export async function exportTimelineAudio(
   }
   // Selected-layer combine isolates the selected audio clips on a temporary sequence clone
   // from first to last so cuts, fades and effects stay intact without touching the user's edit.
-  const ok =
+  const { ok, warning } =
     scope === "selected"
-      ? await exportSelectedAudio(ppro, project, sequence, outputPath, presetPath, connected)
-      : await ppro.EncoderManager.getManager().exportSequence(
+      ? await exportSelectedAudio(
+          ppro,
+          project,
           sequence,
-          ppro.Constants.ExportType.IMMEDIATELY,
           outputPath,
           presetPath,
-          true,
-        );
-  if (!ok) throw new Error("Premiere cancelled or failed the audio export. Check the WAV preset.");
+          connected,
+          request.selectionFingerprint,
+        )
+      : {
+          ok: await ppro.EncoderManager.getManager().exportSequence(
+            sequence,
+            ppro.Constants.ExportType.IMMEDIATELY,
+            outputPath,
+            presetPath,
+            true,
+          ),
+          warning: undefined,
+        };
+  if (!ok)
+    throw new Error(
+      "Premiere cancelled or failed the audio export. Check the WAV preset." +
+        (warning ? " " + warning : ""),
+    );
+  return warning;
 }

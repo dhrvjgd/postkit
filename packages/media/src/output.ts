@@ -10,7 +10,17 @@ const unsupportedLink = (error: unknown) =>
 
 /** Publish a finished file without overwriting another job or a pre-existing file.
  * The caller retains ownership of the temporary file and removes it on cleanup. */
-export async function publishOutput(source: string, output: string, signal?: AbortSignal) {
+export interface PublishedOutput {
+  path: string;
+  identity: Awaited<ReturnType<typeof lstat>>;
+}
+
+export async function publishOutput(
+  source: string,
+  output: string,
+  signal?: AbortSignal,
+  onPublished?: (output: PublishedOutput) => void,
+) {
   const { dir, name, ext } = parse(output);
   let staged: string | undefined;
   let linksUnavailable = false;
@@ -21,7 +31,9 @@ export async function publishOutput(source: string, output: string, signal?: Abo
       try {
         if (!linksUnavailable) {
           try {
+            const identity = onPublished ? await lstat(staged ?? source) : undefined;
             await link(staged ?? source, path);
+            if (identity) onPublished?.({ path, identity });
             return path;
           } catch (error) {
             if ((error as NodeJS.ErrnoException).code === "EEXIST") continue;
@@ -70,8 +82,11 @@ export async function publishOutput(source: string, output: string, signal?: Abo
           await handle.close();
           signal?.throwIfAborted();
           if (!(await stillOurs())) throw new Error("The reserved output path changed.");
+          const publishedIdentity = onPublished ? await lstat(staged) : undefined;
+          signal?.throwIfAborted();
           await rename(staged, path);
           staged = undefined;
+          if (publishedIdentity) onPublished?.({ path, identity: publishedIdentity });
           return path;
         } catch (error) {
           await handle.close().catch(() => {});
@@ -84,5 +99,50 @@ export async function publishOutput(source: string, output: string, signal?: Abo
     }
   } finally {
     if (staged) await rm(staged, { force: true }).catch(() => {});
+  }
+}
+
+/** Roll back only files we published and which still have the recorded file identity. */
+export async function rollbackPublishedOutputs(published: readonly PublishedOutput[]) {
+  await Promise.all(
+    published.map(async ({ path, identity }) => {
+      const current = await lstat(path).catch(() => null);
+      if (
+        current?.isFile() &&
+        current.dev === identity.dev &&
+        current.ino === identity.ino &&
+        current.birthtimeMs === identity.birthtimeMs &&
+        current.size === identity.size &&
+        current.mtimeMs === identity.mtimeMs
+      ) {
+        await rm(path, { force: true }).catch(() => {});
+      }
+    }),
+  );
+}
+
+/** Publish pre-rendered outputs as one retryable group without overwriting prior files. */
+export async function publishOutputGroup(
+  outputs: readonly { source: string; output: string }[],
+  signal?: AbortSignal,
+  receipts: PublishedOutput[] = [],
+): Promise<string[]> {
+  const published: PublishedOutput[] = [];
+  try {
+    const paths: string[] = [];
+    for (const entry of outputs) {
+      signal?.throwIfAborted();
+      paths.push(
+        await publishOutput(entry.source, entry.output, signal, (receipt) => {
+          published.push(receipt);
+          receipts.push(receipt);
+        }),
+      );
+    }
+    signal?.throwIfAborted();
+    return paths;
+  } catch (error) {
+    await rollbackPublishedOutputs(published);
+    throw error;
   }
 }

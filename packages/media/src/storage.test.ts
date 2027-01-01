@@ -9,7 +9,7 @@ import { FUSEALIGN_FILE_NAME } from "./align.js";
 import { CLEANUP_MODELS, uninstallCrispAsrBinary } from "./cleanup.js";
 import { SEPARATION_MODELS } from "./separate.js";
 import { deleteStoredModel, getStorageStatus, isAllowedModelTarget } from "./storage.js";
-import { testCli } from "./test-cli.js";
+import { testCli, testModelFile } from "./test-cli.js";
 import { uninstallWhisperBinary, WHISPER_MODELS } from "./transcribe.js";
 
 describe("storage management", () => {
@@ -210,15 +210,14 @@ describe("storage management", () => {
 
     const whisper = WHISPER_MODELS[0]!;
     const sidon = CLEANUP_MODELS.find((model) => model.id === "sidon-v0.1-q8_0")!;
-    const size = 1024 * 1024;
     const sidonPath = join(shared, sidon.fileName);
-    await writeFile(join(shared, whisper.fileName), Buffer.alloc(size));
-    await writeFile(sidonPath, Buffer.alloc(size));
+    await testModelFile(join(shared, whisper.fileName), whisper.sizeBytes);
+    await testModelFile(sidonPath, sidon.sizeBytes);
     await writeFile(join(shared, "legacy.bin"), "old");
 
     const status = await Effect.runPromise(getStorageStatus());
     expect(status.models).toHaveLength(3);
-    expect(status.totalModelBytes).toBe(2 * size + 3);
+    expect(status.totalModelBytes).toBe(whisper.sizeBytes + sidon.sizeBytes + 3);
     const byName = new Map(status.models.map((model) => [model.fileName, model]));
     expect(byName.get(whisper.fileName)).toMatchObject({
       known: true,
@@ -246,7 +245,7 @@ describe("storage management", () => {
     await expect(Effect.runPromise(uninstallCrispAsrBinary())).rejects.toThrow("Sidon");
 
     const after = await Effect.runPromise(deleteStoredModel(sidonPath));
-    expect(after.totalModelBytes).toBe(size + 3);
+    expect(after.totalModelBytes).toBe(whisper.sizeBytes + 3);
     expect(after.runtimes.find((runtime) => runtime.id === "crispasr")).toMatchObject({
       removable: true,
       modelCount: 0,

@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { Effect } from "effect";
 
 import {
+  alignStandardCaptionSegments,
   alignWordsWithFuseAlign,
   buildBsRoformerArgs,
   buildEncodeAudioArgs,
@@ -222,6 +223,54 @@ describe("transcribe helpers", () => {
       { word: "world.", startMs: 620, endMs: 1100 },
     ]);
 
+    expect(parsed.segmentWordRanges).toEqual([
+      { start: 0, end: 2 },
+      { start: 2, end: 2 },
+    ]);
+    const fixed = [
+      { word: "Hello", startMs: 160, endMs: 500 },
+      { word: "world.", startMs: 700, endMs: 1250 },
+    ];
+    const all = new Set([0, 1]);
+    const adjusted = alignStandardCaptionSegments(
+      parsed.segments,
+      parsed.words,
+      fixed,
+      parsed.segmentWordRanges,
+      all,
+    );
+    expect(adjusted).toEqual([
+      { startMs: 160, endMs: 1250, text: "Hello world." },
+      parsed.segments[1]!,
+    ]);
+    for (const incomplete of [new Set<number>(), new Set([0]), new Set([1])]) {
+      expect(
+        alignStandardCaptionSegments(
+          parsed.segments,
+          parsed.words,
+          fixed,
+          parsed.segmentWordRanges,
+          incomplete,
+        ),
+      ).toEqual(parsed.segments);
+    }
+    for (const invalid of [
+      fixed.slice(0, 1),
+      [fixed[0]!, { ...fixed[1]!, word: "wrong" }],
+      [{ ...fixed[0]!, startMs: NaN }, fixed[1]!],
+      [fixed[0]!, { ...fixed[1]!, endMs: 2000 }],
+    ]) {
+      expect(
+        alignStandardCaptionSegments(
+          parsed.segments,
+          parsed.words,
+          invalid,
+          parsed.segmentWordRanges,
+          all,
+        ),
+      ).toEqual(parsed.segments);
+    }
+    expect(formatSrt(adjusted)).toContain("00:00:00,160 --> 00:00:01,250");
     const srt = formatSrt(parsed.segments);
     expect(srt).toContain("00:00:00,000 --> 00:00:01,500");
     expect(srt).toContain("2\n00:00:01,500 --> 00:00:03,200");

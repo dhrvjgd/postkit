@@ -3,7 +3,7 @@ import * as fs from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { publishOutput } from "./output.js";
+import { publishOutput, publishOutputGroup } from "./output.js";
 
 let dir: string;
 let source: string;
@@ -78,4 +78,52 @@ test("a linkless destination publishes staged media with an exclusive reservatio
   } finally {
     link.mockRestore();
   }
+});
+
+test("a failed output group rolls back only new files and leaves preexisting results alone", async () => {
+  await fs.writeFile(output, "existing");
+  await expect(
+    publishOutputGroup([
+      { source, output },
+      { source: join(dir, "missing"), output: join(dir, "second.wav") },
+    ]),
+  ).rejects.toThrow();
+  expect(await fs.readFile(output, "utf8")).toBe("existing");
+  expect((await fs.readdir(dir)).sort()).toEqual(["result.wav", "source.wav"]);
+});
+
+test("cancelling after the first publication rolls back the entire new group", async () => {
+  const controller = new AbortController();
+  const realLink = fs.link;
+  const link = spyOn(fs, "link").mockImplementationOnce(async (...args) => {
+    await realLink(...args);
+    controller.abort();
+  });
+  try {
+    await expect(
+      publishOutputGroup(
+        [
+          { source, output },
+          { source, output: join(dir, "second.wav") },
+        ],
+        controller.signal,
+      ),
+    ).rejects.toThrow();
+    expect(await fs.readdir(dir)).toEqual(["source.wav"]);
+  } finally {
+    link.mockRestore();
+  }
+});
+
+test("successful group publication preserves existing names and publishes every new output", async () => {
+  await fs.writeFile(output, "existing");
+  const second = join(dir, "second.wav");
+  expect(
+    await publishOutputGroup([
+      { source, output },
+      { source, output: second },
+    ]),
+  ).toEqual([join(dir, "result (2).wav"), second]);
+  expect(await fs.readFile(output, "utf8")).toBe("existing");
+  expect(await fs.readFile(second, "utf8")).toBe("finished audio");
 });

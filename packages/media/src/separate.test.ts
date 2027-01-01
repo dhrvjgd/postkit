@@ -1,12 +1,13 @@
-import { afterAll, beforeAll, expect, test } from "bun:test";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { afterAll, beforeAll, expect, spyOn, test } from "bun:test";
+import * as fs from "node:fs/promises";
+import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { Effect } from "effect";
 
 import { separateMedia, SEPARATION_MODELS } from "./separate.js";
-import { testCli } from "./test-cli.js";
+import { testCli, testModelFile } from "./test-cli.js";
 import { ToolchainLive } from "./toolchain.js";
 import type { SeparateOptions } from "./types.js";
 
@@ -27,7 +28,7 @@ beforeAll(async () => {
   dir = await mkdtemp(join(tmpdir(), "postkit-stems-"));
   process.env.POSTKIT_SEPARATION_MODELS_DIR = dir;
   for (const model of SEPARATION_MODELS) {
-    await writeFile(join(dir, model.fileName), Buffer.alloc(1024 * 1024));
+    await testModelFile(join(dir, model.fileName), model.sizeBytes);
   }
   // Deterministic stems with different levels let us detect swapped tracks,
   // accidental normalization and including vocals in a six-stem backing mix.
@@ -75,7 +76,9 @@ afterAll(async () => {
 });
 
 const separate = (
-  options: Pick<SeparateOptions, "modelId" | "selectedStems" | "remuxVideoDualTrack">,
+  options: Pick<SeparateOptions, "modelId" | "selectedStems" | "remuxVideoDualTrack"> & {
+    outputDir?: string;
+  },
 ) =>
   Effect.runPromise(
     separateMedia({
@@ -133,3 +136,31 @@ test("dual-track video keeps vocals and sums all five backing stems even when sa
   expect(rms(samples(result.remuxedVideoPath!, 0)) / level).toBeCloseTo(0.25, 1);
   expect(rms(samples(result.remuxedVideoPath!, 1)) / level).toBeCloseTo(0.625, 1);
 }, 15000);
+
+test("failed multi-stem publication rolls back the group so retry uses original filenames", async () => {
+  const outputDir = join(dir, "retry");
+  const options = {
+    modelId: "melband-roformer-deux",
+    selectedStems: ["vocals", "instrumental"],
+    outputDir,
+  } as const;
+  const realLink = fs.link;
+  const link = spyOn(fs, "link")
+    .mockImplementationOnce((...args) => realLink(...args))
+    .mockRejectedValueOnce(Object.assign(new Error("injected publish failure"), { code: "EIO" }));
+  try {
+    await expect(
+      separate({ ...options, selectedStems: [...options.selectedStems] }),
+    ).rejects.toThrow("injected publish failure");
+    expect(await fs.readdir(outputDir)).toEqual([]);
+  } finally {
+    link.mockRestore();
+  }
+  const retry = await separate({ ...options, selectedStems: [...options.selectedStems] });
+  expect(retry.vocalsPath).toBe(join(outputDir, "input_vocals.wav"));
+  expect(retry.instrumentalPath).toBe(join(outputDir, "input_instrumental.wav"));
+  expect((await fs.readdir(outputDir)).sort()).toEqual([
+    "input_instrumental.wav",
+    "input_vocals.wav",
+  ]);
+}, 30000);

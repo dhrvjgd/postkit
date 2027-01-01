@@ -15,7 +15,7 @@ import {
 import { cpus, homedir, tmpdir } from "node:os";
 import { basename, dirname, extname, join } from "node:path";
 
-import { Effect } from "effect";
+import { Effect, Exit } from "effect";
 
 import {
   alignWordsWithFuseAlign,
@@ -31,11 +31,12 @@ import {
   createDownloadAbortError,
   downloadToFile,
   extractRuntimeArchive,
+  hasExpectedFileSize,
   isDownloadAbortError,
 } from "./download.js";
 import { ConversionError, type ToolchainError } from "./errors.js";
 import { prepareFuseAlignSource } from "./fusealign-source.js";
-import { publishOutput } from "./output.js";
+import { type PublishedOutput, publishOutputGroup, rollbackPublishedOutputs } from "./output.js";
 import { probeMedia } from "./probe.js";
 import {
   readStreamToString,
@@ -368,7 +369,7 @@ async function resolveFuseAlignBinary(): Promise<{
 async function getAlignerInfo(): Promise<AlignerModelInfo> {
   const filePath = join(resolveAlignerDir(), FUSEALIGN_FILE_NAME);
   const [installed, bin] = await Promise.all([
-    fileExistsWithSize(filePath, Math.min(1024 * 1024, FUSEALIGN_SIZE_BYTES)),
+    hasExpectedFileSize(filePath, FUSEALIGN_SIZE_BYTES),
     resolveFuseAlignBinary(),
   ]);
   return {
@@ -465,7 +466,7 @@ async function listWhisperModels(): Promise<WhisperModelInfo[]> {
   return Promise.all(
     WHISPER_MODELS.map(async (spec) => {
       const filePath = join(modelsDir, spec.fileName);
-      const installed = await fileExistsWithSize(filePath, Math.min(1024 * 1024, spec.sizeBytes));
+      const installed = await hasExpectedFileSize(filePath, spec.sizeBytes);
       return { ...spec, installed, filePath };
     }),
   );
@@ -941,7 +942,7 @@ export const downloadWhisperModel = (
 
     const destPath = join(resolveWhisperModelsDir(), spec.fileName);
     const alreadyExists = yield* Effect.promise(() =>
-      fileExistsWithSize(destPath, Math.min(1024 * 1024, spec.sizeBytes)),
+      hasExpectedFileSize(destPath, spec.sizeBytes),
     );
     if (alreadyExists) {
       return yield* getTranscribeStatus();
@@ -1164,9 +1165,7 @@ export const downloadAlignerModel = (
     }
     const alignerDir = resolveAlignerDir();
     const destPath = join(alignerDir, FUSEALIGN_FILE_NAME);
-    const exists = yield* Effect.promise(() =>
-      fileExistsWithSize(destPath, Math.min(1024 * 1024, FUSEALIGN_SIZE_BYTES)),
-    );
+    const exists = yield* Effect.promise(() => hasExpectedFileSize(destPath, FUSEALIGN_SIZE_BYTES));
     if (exists) {
       return yield* getTranscribeStatus();
     }
@@ -1576,6 +1575,7 @@ function isPunctuationOnly(raw: string): boolean {
 export function parseWhisperJsonOutput(rawJson: string): {
   segments: TranscriptSegment[];
   words: TranscriptWord[];
+  segmentWordRanges: { start: number; end: number }[];
   text: string;
   language: string;
 } {
@@ -1583,6 +1583,7 @@ export function parseWhisperJsonOutput(rawJson: string): {
   const segments: TranscriptSegment[] = [];
   const words: TranscriptWord[] = [];
   const dtwWordMeta: Array<{ hasDtw: boolean; lastDtwMs: number }> = [];
+  const segmentWordRanges: { start: number; end: number }[] = [];
 
   for (const entry of parsed.transcription ?? []) {
     const text = (entry.text ?? "").trim();
@@ -1590,6 +1591,7 @@ export function parseWhisperJsonOutput(rawJson: string): {
     const segStartMs = Math.max(0, Math.round(entry.offsets?.from ?? 0));
     const segEndMs = Math.max(segStartMs, Math.round(entry.offsets?.to ?? segStartMs));
     segments.push({ startMs: segStartMs, endMs: segEndMs, text });
+    const wordStart = words.length;
 
     if (Array.isArray(entry.tokens)) {
       let current: {
@@ -1638,6 +1640,7 @@ export function parseWhisperJsonOutput(rawJson: string): {
       }
       flush();
     }
+    segmentWordRanges.push({ start: wordStart, end: words.length });
   }
 
   // Clamp word end times so DTW cues stay tight and never overlap the next word.
@@ -1666,7 +1669,66 @@ export function parseWhisperJsonOutput(rawJson: string): {
     .join(" ")
     .trim();
   const language = parsed.result?.language ?? "auto";
-  return { segments, words, text, language };
+  return { segments, words, segmentWordRanges, text, language };
+}
+
+/** Keep Whisper's Standard text/cue grouping and apply only verified word boundaries. */
+export function alignStandardCaptionSegments(
+  segments: readonly TranscriptSegment[],
+  originalWords: readonly TranscriptWord[],
+  alignedWords: readonly TranscriptWord[],
+  ranges: readonly { start: number; end: number }[],
+  alignedWordIndexes: ReadonlySet<number>,
+): TranscriptSegment[] {
+  if (segments.length !== ranges.length || originalWords.length !== alignedWords.length)
+    return [...segments];
+  const result = segments.map((segment, index) => {
+    const range = ranges[index];
+    if (
+      !range ||
+      !Number.isInteger(range.start) ||
+      !Number.isInteger(range.end) ||
+      range.start < 0 ||
+      range.end > alignedWords.length ||
+      range.start >= range.end ||
+      !alignedWordIndexes.has(range.start) ||
+      !alignedWordIndexes.has(range.end - 1)
+    )
+      return segment;
+    const words = alignedWords.slice(range.start, range.end);
+    if (
+      words.some(
+        (word, i) =>
+          word.word !== originalWords[range.start + i]?.word ||
+          !Number.isFinite(word.startMs) ||
+          !Number.isFinite(word.endMs) ||
+          word.startMs < 0 ||
+          word.endMs <= word.startMs ||
+          (i > 0 && (word.startMs < words[i - 1]!.startMs || word.endMs < words[i - 1]!.endMs)),
+      )
+    )
+      return segment;
+    const first = words[0]!;
+    const last = words.at(-1)!;
+    return { ...segment, startMs: first.startMs, endMs: last.endMs };
+  });
+  // Do not introduce overlapping cues when one cue falls back or two aligned
+  // boundaries conflict. Restoring the original neighbour may affect its neighbour,
+  // so revisit only pairs next to a reverted cue.
+  const queue = result.slice(1).map((_, i) => i);
+  for (let q = 0; q < queue.length; q++) {
+    const i = queue[q]!;
+    if (result[i]!.endMs <= result[i + 1]!.startMs) continue;
+    if (result[i] !== segments[i]) {
+      result[i] = segments[i]!;
+      if (i > 0) queue.push(i - 1);
+    }
+    if (result[i + 1] !== segments[i + 1]) {
+      result[i + 1] = segments[i + 1]!;
+      if (i + 2 < result.length) queue.push(i + 1);
+    }
+  }
+  return result;
 }
 
 function buildStemBasePath(inputPath: string, outputDir: string): string {
@@ -1711,7 +1773,7 @@ export const transcribeMedia = (
 
       const modelPath = join(resolveWhisperModelsDir(), modelSpec.fileName);
       const hasModel = yield* Effect.promise(() =>
-        fileExistsWithSize(modelPath, Math.min(1024 * 1024, modelSpec.sizeBytes)),
+        hasExpectedFileSize(modelPath, modelSpec.sizeBytes),
       );
       if (!hasModel) {
         return yield* new ConversionError({
@@ -1976,6 +2038,7 @@ export const transcribeMedia = (
       // Stage 2.5: Optional FuseAlign v2 forced alignment for frame-accurate word timestamps.
       let finalWords = parsed.words;
       let usedAlignment = false;
+      const alignedWordIndexes = new Set<number>();
       if (precheckedAligner && parsed.words.length > 0) {
         const binaryPath = precheckedAligner.binaryPath!;
         onProgress?.({
@@ -1991,6 +2054,7 @@ export const transcribeMedia = (
               wavPath: tempWavPath,
               tempDir,
               words: parsed.words,
+              alignedWordIndexes,
               durationSeconds: media.durationSeconds,
               signal,
             }),
@@ -2031,7 +2095,15 @@ export const transcribeMedia = (
           ? normalizedWords.map((w) => ({ startMs: w.startMs, endMs: w.endMs, text: w.word }))
           : captionMode === "short" && usedAlignment && normalizedWords.length > 0
             ? groupWordsIntoShortSegments(normalizedWords, 24)
-            : normalizedParsedSegments;
+            : captionMode === "standard" && usedAlignment
+              ? alignStandardCaptionSegments(
+                  normalizedParsedSegments,
+                  parsed.words,
+                  finalWords,
+                  parsed.segmentWordRanges,
+                  alignedWordIndexes,
+                )
+              : normalizedParsedSegments;
 
       const exportSegments = options.gapless
         ? makeTimingsGapless(rawExportSegments)
@@ -2051,44 +2123,63 @@ export const transcribeMedia = (
       const resolvedLanguage = modelSpec.languages === "hinglish" ? "hinglish" : parsed.language;
 
       const stemBase = buildStemBasePath(options.inputPath, options.outputDir);
-      const outputPaths: Partial<Record<TranscriptOutputFormat, string>> = {};
-
-      for (const fmt of formats) {
-        const outPath = `${stemBase}.${fmt}`;
-        const content =
-          fmt === "srt"
-            ? formatSrt(exportSegments)
-            : fmt === "vtt"
-              ? formatVtt(exportSegments)
-              : fmt === "txt"
-                ? formatTxt(normalizedParsedSegments)
-                : `${JSON.stringify(
-                    {
-                      ...source,
-                      modelId: options.modelId,
-                      language: resolvedLanguage,
-                      captionMode,
-                      text: normalizedText,
-                      segments: exportSegments,
-                      words: exportWords,
-                    },
-                    null,
-                    2,
-                  )}\n`;
-
-        outputPaths[fmt] = yield* Effect.tryPromise({
-          try: async (signal) => {
-            const tmpFile = `${outPath}.postkit-tmp-${randomUUID()}`;
+      const receipts: PublishedOutput[] = [];
+      let pendingWrite: Promise<Partial<Record<TranscriptOutputFormat, string>>> | undefined;
+      yield* Effect.addFinalizer((exit) =>
+        Effect.promise(async () => {
+          await pendingWrite?.catch(() => {});
+          if (Exit.isFailure(exit)) await rollbackPublishedOutputs(receipts);
+        }),
+      );
+      const outputPaths = yield* Effect.tryPromise({
+        try: (signal) => {
+          pendingWrite = (async () => {
+            const stagingDir = await mkdtemp(join(options.outputDir, ".postkit-transcript-"));
             try {
-              await writeFile(tmpFile, content, "utf8");
-              return await publishOutput(tmpFile, outPath, signal);
+              const staged: { format: TranscriptOutputFormat; source: string; output: string }[] =
+                [];
+              for (const fmt of formats) {
+                signal.throwIfAborted();
+                const outPath = `${stemBase}.${fmt}`;
+                const content =
+                  fmt === "srt"
+                    ? formatSrt(exportSegments)
+                    : fmt === "vtt"
+                      ? formatVtt(exportSegments)
+                      : fmt === "txt"
+                        ? formatTxt(normalizedParsedSegments)
+                        : `${JSON.stringify(
+                            {
+                              ...source,
+                              modelId: options.modelId,
+                              language: resolvedLanguage,
+                              captionMode,
+                              text: normalizedText,
+                              segments: exportSegments,
+                              words: exportWords,
+                            },
+                            null,
+                            2,
+                          )}\n`;
+                const sourcePath = join(stagingDir, `${staged.length}.${fmt}`);
+                await writeFile(sourcePath, content, { encoding: "utf8", flag: "wx", signal });
+                staged.push({ format: fmt, source: sourcePath, output: outPath });
+              }
+              const paths = await publishOutputGroup(staged, signal, receipts);
+              const result: Partial<Record<TranscriptOutputFormat, string>> = {};
+              staged.forEach((entry, index) => {
+                result[entry.format] = paths[index]!;
+              });
+              return result;
             } finally {
-              await rm(tmpFile, { force: true }).catch(() => {});
+              await rm(stagingDir, { recursive: true, force: true }).catch(() => {});
             }
-          },
-          catch: (cause) => new ConversionError({ message: `Failed writing ${outPath}`, cause }),
-        });
-      }
+          })();
+          return pendingWrite;
+        },
+        catch: (cause) =>
+          new ConversionError({ message: "Failed writing transcript files", cause }),
+      });
 
       return {
         inputPath: options.inputPath,

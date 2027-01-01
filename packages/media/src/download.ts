@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { mkdir, open, rename, rm } from "node:fs/promises";
+import { mkdir, open, rename, rm, stat } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 
 import { runProcess } from "./process.js";
@@ -19,6 +19,21 @@ export function isDownloadAbortError(error: unknown): boolean {
     if (err.cause && err.cause !== error) return isDownloadAbortError(err.cause);
   }
   return false;
+}
+
+/** A pinned model must match the same size checked at download time.
+ * This detects incomplete/wrong-size files, not same-size corruption. */
+export async function hasExpectedFileSize(
+  filePath: string,
+  expectedSize: number,
+): Promise<boolean> {
+  if (!Number.isSafeInteger(expectedSize) || expectedSize <= 0) return false;
+  try {
+    const info = await stat(filePath);
+    return info.isFile() && info.size === expectedSize;
+  } catch {
+    return false;
+  }
 }
 
 export async function downloadToFile(

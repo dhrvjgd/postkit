@@ -3,16 +3,17 @@ import { chmod, cp, mkdir, mkdtemp, readdir, rename, rm, stat, symlink } from "n
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, extname, join, resolve } from "node:path";
 
-import { Effect } from "effect";
+import { Effect, Exit } from "effect";
 
 import {
   createDownloadAbortError,
   downloadToFile,
   extractRuntimeArchive,
+  hasExpectedFileSize,
   isDownloadAbortError,
 } from "./download.js";
 import { ConversionError, type ToolchainError } from "./errors.js";
-import { publishOutput } from "./output.js";
+import { type PublishedOutput, publishOutputGroup, rollbackPublishedOutputs } from "./output.js";
 import { probeMedia } from "./probe.js";
 import { readStreamToString, runProcess, spawnProcess, which } from "./process.js";
 import { DOWNLOAD_CANCELLED_MESSAGE } from "./rpc.js";
@@ -189,15 +190,6 @@ function buildBsRoformerEnv(binaryPath: string, forceCpu = false): NodeJS.Proces
     delete env["BSR_FORCE_CPU"];
   }
   return env;
-}
-
-async function fileExistsWithSize(filePath: string, minSize = 1024): Promise<boolean> {
-  try {
-    const info = await stat(filePath);
-    return info.isFile() && info.size >= minSize;
-  } catch {
-    return false;
-  }
 }
 
 async function isRunnableBsRoformer(filePath: string): Promise<boolean> {
@@ -431,7 +423,7 @@ async function listSeparationModels(): Promise<SeparationModelInfo[]> {
   return Promise.all(
     SEPARATION_MODELS.map(async (spec) => {
       const filePath = join(modelsDir, spec.fileName);
-      const installed = await fileExistsWithSize(filePath, Math.min(1024 * 1024, spec.sizeBytes));
+      const installed = await hasExpectedFileSize(filePath, spec.sizeBytes);
       return { ...spec, installed, filePath };
     }),
   );
@@ -590,9 +582,7 @@ export const downloadSeparationModel = (
     }
 
     const destPath = join(resolveSeparationModelsDir(), spec.fileName);
-    const exists = yield* Effect.promise(() =>
-      fileExistsWithSize(destPath, Math.min(1024 * 1024, spec.sizeBytes)),
-    );
+    const exists = yield* Effect.promise(() => hasExpectedFileSize(destPath, spec.sizeBytes));
     if (exists) {
       return yield* getVocalSeparatorStatus();
     }
@@ -968,9 +958,7 @@ export const separateMedia = (
       }
 
       const modelPath = join(resolveSeparationModelsDir(), spec.fileName);
-      const hasModel = yield* Effect.promise(() =>
-        fileExistsWithSize(modelPath, Math.min(1024 * 1024, spec.sizeBytes)),
-      );
+      const hasModel = yield* Effect.promise(() => hasExpectedFileSize(modelPath, spec.sizeBytes));
       if (!hasModel) {
         return yield* new ConversionError({
           message: `Separation model "${spec.label}" is not downloaded yet.`,
@@ -1265,76 +1253,88 @@ export const separateMedia = (
           }),
       });
 
-      const writeAtomicWithFfmpeg = (
-        tempPath: string,
-        finalPath: string,
-        args: string[],
-        failureMessage: string,
-      ) =>
-        Effect.scoped(
-          Effect.gen(function* () {
-            yield* Effect.addFinalizer(() =>
-              Effect.promise(() => rm(tempPath, { force: true }).catch(() => {})),
-            );
-            return yield* Effect.tryPromise({
-              try: async (signal) => {
-                await runFfmpegSimple(ffmpegPath, args, signal);
-                return publishOutput(tempPath, finalPath, signal);
-              },
-              catch: (cause) =>
-                new ConversionError({
-                  message: cause instanceof Error ? cause.message : failureMessage,
-                  cause,
-                }),
-            });
+      const receipts: PublishedOutput[] = [];
+      let pendingWrite:
+        | Promise<{
+            stemPaths: Partial<Record<SeparationStemId, string>>;
+            remuxedVideoPath: string | null;
+          }>
+        | undefined;
+      yield* Effect.addFinalizer((exit) =>
+        Effect.promise(async () => {
+          await pendingWrite?.catch(() => {});
+          if (Exit.isFailure(exit)) await rollbackPublishedOutputs(receipts);
+        }),
+      );
+      const { stemPaths, remuxedVideoPath } = yield* Effect.tryPromise({
+        try: (signal) => {
+          pendingWrite = (async () => {
+            const stagingDir = await mkdtemp(join(options.outputDir, ".postkit-separation-"));
+            const staged: { source: string; output: string; stem?: SeparationStemId }[] = [];
+            try {
+              for (const stem of requestedStems) {
+                signal.throwIfAborted();
+                const inputWav = rawStems.get(stem);
+                if (!inputWav) throw new Error(`Missing ${stem} stem.`);
+                const outPath = join(
+                  options.outputDir,
+                  `${baseName}_${stem}.${options.outputFormat}`,
+                );
+                const tempOutPath = join(stagingDir, `${stem}.${options.outputFormat}`);
+                await runFfmpegSimple(
+                  ffmpegPath,
+                  buildEncodeAudioArgs(
+                    inputWav,
+                    tempOutPath,
+                    options.outputFormat,
+                    options.wavBitDepth,
+                  ),
+                  signal,
+                );
+                staged.push({ source: tempOutPath, output: outPath, stem });
+              }
+              if (needsVideoRemux && plannedRemuxPath) {
+                signal.throwIfAborted();
+                onProgress?.({
+                  stage: "remuxing",
+                  percent: 96,
+                  message: "Remuxing video tracks...",
+                });
+                const instrumental = rawStems.get("instrumental")!;
+                const tempRemuxPath = join(stagingDir, `remux${remuxExt}`);
+                const remuxArgs = options.remuxVideoDualTrack
+                  ? buildRemuxDualTrackArgs(
+                      options.inputPath,
+                      rawStems.get("vocals")!,
+                      instrumental,
+                      tempRemuxPath,
+                    )
+                  : buildRemuxInstrumentalArgs(options.inputPath, instrumental, tempRemuxPath);
+                await runFfmpegSimple(ffmpegPath, remuxArgs, signal);
+                staged.push({ source: tempRemuxPath, output: plannedRemuxPath });
+              }
+              const paths = await publishOutputGroup(staged, signal, receipts);
+              const stemPaths: Partial<Record<SeparationStemId, string>> = {};
+              let remuxedVideoPath: string | null = null;
+              staged.forEach((entry, index) => {
+                if (entry.stem) stemPaths[entry.stem] = paths[index]!;
+                else remuxedVideoPath = paths[index]!;
+              });
+              return { stemPaths, remuxedVideoPath };
+            } finally {
+              await rm(stagingDir, { recursive: true, force: true }).catch(() => {});
+            }
+          })();
+          return pendingWrite;
+        },
+        catch: (cause) =>
+          new ConversionError({
+            message: cause instanceof Error ? cause.message : "Failed writing separation outputs",
+            cause,
           }),
-        );
-
-      const stemPaths: Partial<Record<SeparationStemId, string>> = {};
-
-      for (const stem of requestedStems) {
-        const inputWav = rawStems.get(stem);
-        if (!inputWav) return yield* new ConversionError({ message: `Missing ${stem} stem.` });
-        const outPath = join(options.outputDir, `${baseName}_${stem}.${options.outputFormat}`);
-        const tempOutPath = join(
-          options.outputDir,
-          `.${baseName}_${stem}.${randomUUID()}.${options.outputFormat}`,
-        );
-        stemPaths[stem] = yield* writeAtomicWithFfmpeg(
-          tempOutPath,
-          outPath,
-          buildEncodeAudioArgs(inputWav, tempOutPath, options.outputFormat, options.wavBitDepth),
-          `Failed encoding ${stem} stem`,
-        );
-      }
-
+      });
       const vocalsPath = stemPaths.vocals ?? null;
       const instrumentalPath = stemPaths.instrumental ?? null;
-      let remuxedVideoPath: string | null = null;
-
-      if (needsVideoRemux && plannedRemuxPath) {
-        onProgress?.({ stage: "remuxing", percent: 96, message: "Remuxing video tracks..." });
-        const instrumental = rawStems.get("instrumental")!;
-        const tempRemuxPath = join(
-          options.outputDir,
-          `.${baseName}${remuxSuffix}.${randomUUID()}${remuxExt}`,
-        );
-        const remuxArgs = options.remuxVideoDualTrack
-          ? buildRemuxDualTrackArgs(
-              options.inputPath,
-              rawStems.get("vocals")!,
-              instrumental,
-              tempRemuxPath,
-            )
-          : buildRemuxInstrumentalArgs(options.inputPath, instrumental, tempRemuxPath);
-
-        remuxedVideoPath = yield* writeAtomicWithFfmpeg(
-          tempRemuxPath,
-          plannedRemuxPath,
-          remuxArgs,
-          "Failed remuxing video",
-        );
-      }
 
       return {
         inputPath: options.inputPath,

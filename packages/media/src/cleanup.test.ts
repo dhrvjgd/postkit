@@ -19,7 +19,7 @@ import {
   uninstallCrispAsrBinary,
 } from "./cleanup.js";
 import { runProcess } from "./process.js";
-import { testCli } from "./test-cli.js";
+import { testCli, testModelFile } from "./test-cli.js";
 import { ToolchainLive } from "./toolchain.js";
 
 describe("audio cleanup", () => {
@@ -151,7 +151,7 @@ describe("audio cleanup", () => {
     await mkdir(runtimeDir, { recursive: true });
 
     const sidon = CLEANUP_MODELS.find((m) => m.id === "sidon-v0.1-q8_0")!;
-    await writeFile(join(modelsDir, sidon.fileName), Buffer.alloc(1024 * 1024, 1));
+    await testModelFile(join(modelsDir, sidon.fileName), sidon.sizeBytes);
     await testCli(join(runtimeDir, "crispasr"), 'console.log("crispasr 0.8.61 [backends: cpu]");');
 
     const wavInput = join(root, "sample.wav");
@@ -219,56 +219,59 @@ describe("audio cleanup", () => {
       process.exit(result.exitCode);
     `,
     );
-    if (process.platform !== "win32") {
-      // Installed models are checked for a minimum file size.
-      await writeFile(binary, " ".repeat(1024 * 1024), { flag: "a" });
-    }
-    const inputPath = join(root, "short.wav");
-    const generated = await runProcess("ffmpeg", [
-      "-v",
-      "error",
-      "-f",
-      "lavfi",
-      "-i",
-      "sine=r=48000:d=0.12",
-      inputPath,
-    ]);
-    expect(generated.exitCode).toBe(0);
-    const result = await Effect.runPromise(
-      cleanupMedia({
+    // The fixture is a real platform executable, not the pinned production binary.
+    const originalSize = model.sizeBytes;
+    Object.assign(model, { sizeBytes: (await stat(binary)).size });
+    try {
+      const inputPath = join(root, "short.wav");
+      const generated = await runProcess("ffmpeg", [
+        "-v",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=r=48000:d=0.12",
         inputPath,
-        outputDir: root,
-        outputFormat: "wav",
-        modelId: model.id,
-        device: "cpu",
-      }).pipe(Effect.provide(ToolchainLive)),
-    );
-    const decoded = await runProcess("ffmpeg", [
-      "-v",
-      "error",
-      "-i",
-      result.outputPath,
-      "-f",
-      "md5",
-      "-",
-    ]);
-    const reference = await runProcess("ffmpeg", [
-      "-v",
-      "error",
-      "-i",
-      inputPath,
-      "-f",
-      "md5",
-      "-",
-    ]);
-    expect(decoded.exitCode).toBe(0);
-    expect(decoded.stdout).toBe(reference.stdout);
+      ]);
+      expect(generated.exitCode).toBe(0);
+      const result = await Effect.runPromise(
+        cleanupMedia({
+          inputPath,
+          outputDir: root,
+          outputFormat: "wav",
+          modelId: model.id,
+          device: "cpu",
+        }).pipe(Effect.provide(ToolchainLive)),
+      );
+      const decoded = await runProcess("ffmpeg", [
+        "-v",
+        "error",
+        "-i",
+        result.outputPath,
+        "-f",
+        "md5",
+        "-",
+      ]);
+      const reference = await runProcess("ffmpeg", [
+        "-v",
+        "error",
+        "-i",
+        inputPath,
+        "-f",
+        "md5",
+        "-",
+      ]);
+      expect(decoded.exitCode).toBe(0);
+      expect(decoded.stdout).toBe(reference.stdout);
+    } finally {
+      Object.assign(model, { sizeBytes: originalSize });
+    }
   }, 30_000);
 
   test("finishes a verbose cleanup without overwriting existing audio", async () => {
     await mkdir(resolveCleanupModelsDir(), { recursive: true });
     const sidon = CLEANUP_MODELS.find((m) => m.id === "sidon-v0.1-q8_0")!;
-    await writeFile(join(resolveCleanupModelsDir(), sidon.fileName), Buffer.alloc(1024 * 1024));
+    await testModelFile(join(resolveCleanupModelsDir(), sidon.fileName), sidon.sizeBytes);
     process.env["POSTKIT_CRISPASR_PATH"] = await testCli(
       join(root, "sidon"),
       `
@@ -311,7 +314,7 @@ describe("audio cleanup", () => {
     const sidon = CLEANUP_MODELS.find((m) => m.id === "sidon-v0.1-q8_0")!;
     const sidonPath = join(modelsDir, sidon.fileName);
     const runtimeFile = join(runtimeDir, "crispasr");
-    await writeFile(sidonPath, Buffer.alloc(1024 * 1024, 1));
+    await testModelFile(sidonPath, sidon.sizeBytes);
     await writeFile(runtimeFile, "stub");
 
     const before = await Effect.runPromise(getAudioCleanupStatus());

@@ -213,6 +213,8 @@ describe("audio cleanup", () => {
       join(dir, model.fileName.replace(/\.exe$/, "")),
       `
       import { join } from "node:path";
+      // Platforms without a pinned download (e.g. win32-arm64) probe --help.
+      if (process.argv.includes("--help")) process.exit(0);
       const output = join(process.argv[process.argv.indexOf("-o") + 1], "input.wav");
       const result = Bun.spawnSync(["ffmpeg", "-v", "error", "-i", process.argv.at(-1),
         "-af", "areverse,atrim=start_sample=1440,areverse", output]);

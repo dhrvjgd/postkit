@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { lstat, mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 
 import type { PremiereReleaseInfo } from "@postkit/media/rpc";
 
@@ -8,6 +8,7 @@ const REPOSITORY = "dhrvjgd/postkit";
 const TAG_PREFIX = "premiere-v";
 const PLUGIN_MAJOR = 1; // Breaking changes to the local bridge require a new major.
 const MAX_BYTES = 8 * 1024 * 1024;
+const MAX_PAGES = 10;
 const CHECK_INTERVAL = 15 * 60 * 1000;
 const headers = { "User-Agent": "PostKit-Premiere-Installer" };
 
@@ -30,7 +31,7 @@ function newestFirst(a: Installer, b: Installer) {
 async function latestInstaller(request: Fetcher): Promise<Installer | undefined> {
   const installers: Installer[] = [];
   const signal = AbortSignal.timeout(12000);
-  for (let page = 1; ; page++) {
+  for (let page = 1; page <= MAX_PAGES; page++) {
     const response = await request(
       `https://api.github.com/repos/${REPOSITORY}/releases?per_page=100&page=${page}`,
       { headers: { ...headers, Accept: "application/vnd.github+json" }, signal },
@@ -152,6 +153,16 @@ export class PremiereReleases {
     }
   }
 
+  private async pruneCache(keepPath: string) {
+    const keepName = basename(keepPath);
+    const files = await readdir(this.directory).catch(() => []);
+    await Promise.all(
+      files
+        .filter((name) => name !== keepName && /^PostKit-[\d.]+-[a-f0-9]{64}\.ccx$/.test(name))
+        .map((name) => rm(join(this.directory, name), { force: true }).catch(() => {})),
+    );
+  }
+
   async prepare(version: string, installedVersion?: string): Promise<string> {
     const installer = this.selected;
     if (!installer || installer.version !== version)
@@ -161,7 +172,10 @@ export class PremiereReleases {
     }
 
     const path = this.path(installer);
-    if (await this.isCached(installer)) return path;
+    if (await this.isCached(installer)) {
+      await this.pruneCache(path);
+      return path;
+    }
     if (!installer.size)
       throw new Error("The cached installer is unavailable. Check your connection and try again.");
     const bytes = await download(this.request, installer);
@@ -173,6 +187,7 @@ export class PremiereReleases {
     } finally {
       await rm(temporary, { force: true });
     }
+    await this.pruneCache(path);
     return path;
   }
 }

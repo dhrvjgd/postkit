@@ -46,6 +46,7 @@ async function post(route: string, body: unknown, headers: Record<string, string
     count?: number;
     error?: string;
     request?: { id: string } | null;
+    handoffTools?: string[];
   };
   return { status: response.status, data };
 }
@@ -180,6 +181,16 @@ describe("Premiere Pro connection", () => {
     expect(bridge.status.pluginVersion).toBeUndefined();
   });
 
+  test("advertises Audio Cleanup and queues local Premiere selections in the right tool", async () => {
+    await bridge.setEnabled(true);
+    const { data } = await post("poll", { project, pluginVersion: "1.2.0" });
+    expect(data.handoffTools).toContain("audio-cleanup");
+    const input = { project, tool: "audio-cleanup", filePaths: [audio] };
+    expect((await post("send", input)).data).toEqual({ ok: true, count: 1 });
+    expect(handoffs[0]).toMatchObject(input);
+    expect((await post("send", { ...input, tool: "workflows" })).status).toBe(400);
+  });
+
   test("validates selected local files and returns the actual queue result", async () => {
     await bridge.setEnabled(true);
     const input = { project, tool: "transcribe", filePaths: [audio, audio] };
@@ -289,6 +300,56 @@ describe("Premiere Pro connection", () => {
     expect(request).not.toHaveProperty("timeline");
     await post("result", { id: request.id });
     await done;
+  });
+
+  test("ignores an in-flight poll that finishes after close()", async () => {
+    await bridge.setEnabled(true);
+    const { promise: bodyGate, resolve: releaseBody } = Promise.withResolvers<void>();
+    const { promise: reading, resolve: markReading } = Promise.withResolvers<void>();
+    const req = {
+      method: "POST",
+      url: "/v1/poll",
+      headers: {
+        host: `localhost:${bridge.port}`,
+        "content-type": "application/json",
+        authorization: `Bearer ${bridge.pairingKey}`,
+      },
+      async *[Symbol.asyncIterator]() {
+        markReading();
+        await bodyGate;
+        yield Buffer.from(JSON.stringify({ project }));
+      },
+    };
+    let statusCode = 0;
+    const res = {
+      setHeader() {},
+      writeHead(code: number) {
+        statusCode = code;
+      },
+      end() {},
+    };
+
+    const handled = (
+      bridge as unknown as { handle: (req: unknown, res: unknown) => Promise<void> }
+    ).handle(req, res);
+    await reading;
+    bridge.close();
+    releaseBody();
+    await handled;
+
+    expect(statusCode).toBe(503);
+    expect(bridge.status.connected).toBe(false);
+    expect(bridge.status.project).toBeNull();
+    expect(statuses.every((s) => !s.connected)).toBe(true);
+  });
+
+  test("rejects empty filePaths in importWorkflow", async () => {
+    await bridge.setEnabled(true);
+    await poll();
+    await expect(bridge.importWorkflow(project.id, [], "current-bin")).rejects.toThrow(
+      "No files to import",
+    );
+    expect(await poll()).toBeNull();
   });
 });
 

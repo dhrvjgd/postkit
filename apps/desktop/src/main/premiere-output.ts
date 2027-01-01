@@ -25,6 +25,14 @@ async function createCaptionFile(
 ): Promise<string> {
   const transcript = Object.values(output.outputPaths).find(Boolean);
   if (!transcript || !output.segments.length) throw new Error("No timed captions to import.");
+  if (
+    typeof transcript !== "string" ||
+    !isAbsolute(transcript) ||
+    transcript.includes("\0") ||
+    (process.platform === "win32" && !/^[a-z]:[\\/]/i.test(transcript))
+  ) {
+    throw new Error("The transcript path isn't a valid local file path.");
+  }
   const { dir, name } = parse(resolve(transcript));
   const srt = formatSrt(output.segments);
   for (let index = 1; index <= 100; index++) {

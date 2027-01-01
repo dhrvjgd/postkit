@@ -1,21 +1,9 @@
 <script lang="ts">
-  import {
-    CheckmarkCircle02Icon,
-    Delete02Icon,
-    Download01Icon,
-    Folder01Icon,
-  } from "@hugeicons/core-free-icons";
+  import { CheckmarkCircle02Icon, Download01Icon, Folder01Icon } from "@hugeicons/core-free-icons";
   import { HugeiconsIcon } from "@hugeicons/svelte";
-  import type {
-    InstallProgress,
-    ToolchainSource,
-    ToolchainStatus,
-    TranscribeStatus,
-    VocalSeparatorStatus,
-  } from "@postkit/media/rpc";
-  import { onMount } from "svelte";
-  import { toast } from "svelte-sonner";
+  import type { InstallProgress, ToolchainSource, ToolchainStatus } from "@postkit/media/rpc";
 
+  import Hint from "#lib/components/Hint.svelte";
   import PremiereSettings from "#lib/components/PremiereSettings.svelte";
   import { Badge } from "#lib/components/ui/badge/index.js";
   import { Button } from "#lib/components/ui/button/index.js";
@@ -26,12 +14,11 @@
     installProgress: InstallProgress | null;
     installing: boolean;
     pickingExisting: boolean;
-    anyActiveJob: boolean;
+    busy: boolean;
     isUpdating: boolean;
     error: string | null;
     onDownload: () => Promise<void>;
     onUseExisting: () => Promise<void>;
-    onRuntimeChanged: (runtime: "whisper" | "bsroformer") => void;
   }
 
   let {
@@ -39,24 +26,15 @@
     installProgress,
     installing,
     pickingExisting,
-    anyActiveJob,
+    busy,
     isUpdating,
     error,
     onDownload,
     onUseExisting,
-    onRuntimeChanged,
   }: Props = $props();
 
-  type RuntimeKey = "whisper" | "bsroformer";
-
-  let transcribeStatus = $state<TranscribeStatus | null>(null);
-  let separatorStatus = $state<VocalSeparatorStatus | null>(null);
-  let loadingRuntimes = $state(false);
-  let uninstalling = $state<RuntimeKey | null>(null);
-  let runtimeError = $state<string | null>(null);
-
-  const busy = $derived(installing || pickingExisting);
-  const actionsDisabled = $derived(!isDesktopRuntime || busy || anyActiveJob || isUpdating);
+  const ffmpegBusy = $derived(installing || pickingExisting);
+  const actionsDisabled = $derived(!isDesktopRuntime || ffmpegBusy || busy || isUpdating);
   const progressPercent = $derived(
     installProgress?.percent !== undefined
       ? Math.min(100, Math.max(0, installProgress.percent))
@@ -72,89 +50,6 @@
 
   const ffmpegSourceLabel = $derived(formatSourceLabel(toolchain?.source));
 
-  const whisperInstalledModels = $derived(
-    transcribeStatus?.models.filter((m) => m.installed).length ?? 0,
-  );
-  const separatorInstalledModels = $derived(
-    separatorStatus?.models.filter((m) => m.installed).length ?? 0,
-  );
-
-  interface RuntimeRow {
-    id: RuntimeKey;
-    title: string;
-    subtitle: string;
-    installed: boolean;
-    source?: ToolchainSource;
-    modelCount: number;
-    blockedMessage: string;
-  }
-
-  const runtimeRows = $derived<RuntimeRow[]>([
-    {
-      id: "whisper",
-      title: "whisper.cpp",
-      subtitle: "Transcribe runtime",
-      installed: Boolean(transcribeStatus?.binaryReady),
-      source: transcribeStatus?.binarySource,
-      modelCount: whisperInstalledModels,
-      blockedMessage:
-        whisperInstalledModels === 1
-          ? "Delete the downloaded Whisper model first to uninstall."
-          : `Delete the ${whisperInstalledModels} downloaded Whisper models first to uninstall.`,
-    },
-    {
-      id: "bsroformer",
-      title: "BSRoformer.cpp",
-      subtitle: "Stem Separator runtime",
-      installed: Boolean(separatorStatus?.bsRoformerBinaryReady),
-      source: separatorStatus?.bsRoformerBinarySource,
-      modelCount: separatorInstalledModels,
-      blockedMessage:
-        separatorInstalledModels === 1
-          ? "Delete the downloaded Stem Separator model first to uninstall."
-          : `Delete the ${separatorInstalledModels} downloaded Stem Separator models first to uninstall.`,
-    },
-  ]);
-
-  async function refreshRuntimes() {
-    if (!isDesktopRuntime) return;
-    loadingRuntimes = true;
-    try {
-      const [nextTranscribe, nextSeparator] = await Promise.all([
-        desktopRpc.getTranscribeStatus(),
-        desktopRpc.getVocalSeparatorStatus(),
-      ]);
-      transcribeStatus = nextTranscribe;
-      separatorStatus = nextSeparator;
-    } catch (err) {
-      runtimeError = err instanceof Error ? err.message : String(err);
-    } finally {
-      loadingRuntimes = false;
-    }
-  }
-
-  async function handleUninstallRuntime(key: RuntimeKey) {
-    if (!isDesktopRuntime || uninstalling || anyActiveJob || isUpdating) return;
-    uninstalling = key;
-    runtimeError = null;
-    try {
-      if (key === "whisper") {
-        transcribeStatus = await desktopRpc.uninstallWhisperBinary();
-        toast.success("whisper.cpp uninstalled");
-      } else {
-        separatorStatus = await desktopRpc.uninstallBsRoformerBinary();
-        toast.success("BSRoformer.cpp uninstalled");
-      }
-      onRuntimeChanged(key);
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      runtimeError = message;
-      toast.error(message);
-    } finally {
-      uninstalling = null;
-    }
-  }
-
   async function revealBinary(filePath: string) {
     if (!isDesktopRuntime) return;
     try {
@@ -163,16 +58,12 @@
       // Ignore reveal errors.
     }
   }
-
-  onMount(() => {
-    void refreshRuntimes();
-  });
 </script>
 
 <div class="flex flex-col gap-5">
   <header class="space-y-1">
     <h1 class="text-foreground text-lg font-semibold tracking-tight">Settings</h1>
-    <p class="text-muted-foreground text-xs">Configure integrations, dependencies and runtimes.</p>
+    <p class="text-muted-foreground text-xs">Configure integrations and dependencies.</p>
   </header>
 
   {#if isDesktopRuntime}
@@ -208,16 +99,24 @@
         <div class="min-w-0 flex-1 space-y-1">
           <div class="min-w-0">
             <p class="text-muted-foreground text-[11px]">ffmpeg</p>
-            <p class="text-foreground truncate font-mono text-xs" title={toolchain.ffmpegPath}>
-              {toolchain.ffmpegPath}
-            </p>
+            <Hint text={toolchain.ffmpegPath} contentClass="break-all" stripTriggerAttrs>
+              {#snippet children(props)}
+                <p {...props} class="text-foreground truncate font-mono text-xs">
+                  {toolchain.ffmpegPath}
+                </p>
+              {/snippet}
+            </Hint>
           </div>
           {#if toolchain.ffprobePath}
             <div class="min-w-0">
               <p class="text-muted-foreground text-[11px]">ffprobe</p>
-              <p class="text-foreground truncate font-mono text-xs" title={toolchain.ffprobePath}>
-                {toolchain.ffprobePath}
-              </p>
+              <Hint text={toolchain.ffprobePath} contentClass="break-all" stripTriggerAttrs>
+                {#snippet children(props)}
+                  <p {...props} class="text-foreground truncate font-mono text-xs">
+                    {toolchain.ffprobePath}
+                  </p>
+                {/snippet}
+              </Hint>
             </div>
           {/if}
         </div>
@@ -283,88 +182,15 @@
       </Button>
     </div>
 
-    {#if anyActiveJob}
+    {#if busy}
       <p class="text-muted-foreground text-[11px]">
-        Finish or cancel active jobs before changing the FFmpeg location.
+        Finish or cancel active jobs, downloads, or builds before changing the FFmpeg location.
       </p>
     {:else}
       <p class="text-muted-foreground text-[11px]">
         Downloading creates an <span class="font-mono">ffmpeg</span> folder inside the location you
         choose. For existing installs, select the <span class="font-mono">ffmpeg</span> executable
         (with <span class="font-mono">ffprobe</span> in the same folder).
-      </p>
-    {/if}
-  </section>
-
-  <section class="border-border bg-card flex flex-col gap-4 rounded-xl border p-4">
-    <div class="space-y-0.5">
-      <h2 class="text-foreground text-sm font-medium">Runtimes</h2>
-      <p class="text-muted-foreground text-xs">
-        Manage optional runtimes downloaded by PostKit. Delete all models for a runtime before
-        uninstalling it.
-      </p>
-    </div>
-
-    {#if runtimeError}
-      <p class="text-destructive text-xs break-words">{runtimeError}</p>
-    {/if}
-
-    <div class="divide-border/70 divide-y">
-      {#each runtimeRows as row (row.id)}
-        {const rowSource = $derived(formatSourceLabel(row.source))}
-        {const isManaged = $derived(row.source === "managed")}
-        {const uninstallBlocked = $derived(row.modelCount > 0)}
-        {const rowDisabled = $derived(
-          !isDesktopRuntime ||
-            uninstallBlocked ||
-            Boolean(uninstalling) ||
-            anyActiveJob ||
-            isUpdating,
-        )}
-        <div class="flex flex-col gap-1.5 py-3 first:pt-0 last:pb-0">
-          <div class="flex items-center justify-between gap-3">
-            <div class="min-w-0 flex-1 space-y-0.5">
-              <div class="flex items-center gap-2">
-                <span class="text-foreground text-sm font-medium">{row.title}</span>
-                {#if row.installed && rowSource}
-                  <Badge variant="secondary" class="text-[10px] font-normal">{rowSource}</Badge>
-                {/if}
-              </div>
-              <p class="text-muted-foreground text-xs">{row.subtitle}</p>
-            </div>
-
-            {#if loadingRuntimes && !transcribeStatus && !separatorStatus}
-              <span class="text-muted-foreground shrink-0 text-xs">Checking…</span>
-            {:else if !row.installed}
-              <span class="text-muted-foreground shrink-0 text-xs">Not installed</span>
-            {:else if isManaged}
-              <Button
-                variant="outline"
-                size="sm"
-                class="shrink-0"
-                disabled={rowDisabled}
-                onclick={() => void handleUninstallRuntime(row.id)}
-              >
-                <HugeiconsIcon icon={Delete02Icon} size={14} />
-                {uninstalling === row.id ? "Uninstalling…" : "Uninstall"}
-              </Button>
-            {:else}
-              <span class="text-muted-foreground shrink-0 text-xs">
-                {row.source === "env" ? "External path" : "System install"}
-              </span>
-            {/if}
-          </div>
-
-          {#if row.installed && isManaged && uninstallBlocked}
-            <p class="text-muted-foreground text-[11px]">{row.blockedMessage}</p>
-          {/if}
-        </div>
-      {/each}
-    </div>
-
-    {#if anyActiveJob}
-      <p class="text-muted-foreground text-[11px]">
-        Finish or cancel active jobs before uninstalling runtimes.
       </p>
     {/if}
   </section>

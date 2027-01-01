@@ -22,19 +22,12 @@ jobs:
           - label: Linux x64
             os: ubuntu-latest
             fusealign-dir: linux-x64
-            tolerate-media-tests: false
           - label: Linux arm64
             os: ubuntu-24.04-arm
             fusealign-dir: linux-arm64
-            tolerate-media-tests: false
           - label: macOS arm64
             os: macos-latest
             fusealign-dir: mac-arm64
-            tolerate-media-tests: true
-          - label: macOS x64
-            os: macos-15-intel
-            fusealign-dir: mac-x64
-            tolerate-media-tests: true
 
     steps:
       - name: Checkout repository
@@ -54,12 +47,14 @@ jobs:
         run: bun run check-types
 
       - name: Cache FFmpeg toolchain
+        if: runner.os != 'macOS'
         uses: actions/cache@v6
         with:
           path: ${{ runner.temp }}/postkit-ffmpeg
           key: ffmpeg-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('packages/media/src/toolchain.ts') }}
 
       - name: Install FFmpeg toolchain
+        if: runner.os != 'macOS'
         env:
           POSTKIT_BIN_DIR: ${{ runner.temp }}/postkit-ffmpeg
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -67,20 +62,36 @@ jobs:
           bun run ffmpeg:install
           echo "$POSTKIT_BIN_DIR" >> "$GITHUB_PATH"
 
-      # macOS currently downloads Evermeet x86_64 FFmpeg, causing pre-existing VideoToolbox/zscale test failures.
-      - name: Run tests
-        continue-on-error: ${{ matrix.tolerate-media-tests }}
+      # Homebrew's standard ffmpeg omits zscale; ffmpeg-full (keg-only) includes zscale and libplacebo.
+      - name: Install FFmpeg toolchain (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          if ! brew list --versions ffmpeg-full >/dev/null 2>&1; then
+            HOMEBREW_NO_AUTO_UPDATE=1 brew install ffmpeg-full
+          fi
+          echo "$(brew --prefix ffmpeg-full)/bin" >> "$GITHUB_PATH"
+
+      - name: Lint
+        if: matrix.label == 'Linux x64'
+        run: bun run lint
+
+      - name: Build Premiere plugin
+        if: matrix.label == 'Linux x64'
+        run: bun run premiere:build
+
+      - name: Run desktop and Premiere tests
         run: |
           bun run -F @postkit/desktop test
           bun run -F @postkit/premiere test
-          bun test packages/media/src/media.test.ts
-          bun test packages/media/src/tools.test.ts
+
+      - name: Run media tests
+        run: bun run -F @postkit/media test
 
       - name: Cache FuseAlign CLI
         uses: actions/cache@v6
         with:
           path: apps/desktop/resources/fusealign/${{ matrix.fusealign-dir }}
-          key: fusealign-${{ matrix.fusealign-dir }}-${{ hashFiles('scripts/build-fusealign.ts') }}
+          key: fusealign-${{ matrix.fusealign-dir }}-${{ hashFiles('scripts/build-fusealign.ts', 'packages/media/src/align.ts', 'packages/media/src/fusealign-source.ts') }}
 
       - name: Build FuseAlign CLI
         run: bun run fusealign:build --if-missing
@@ -119,21 +130,18 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           bun run ffmpeg:install
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Add-Content -Path $env:GITHUB_PATH -Value $env:POSTKIT_BIN_DIR
 
       - name: Run tests
         shell: pwsh
-        run: |
-          bun run -F @postkit/desktop test
-          bun run -F @postkit/premiere test
-          bun test packages/media/src/media.test.ts
-          bun test packages/media/src/tools.test.ts
+        run: bun run test
 
       - name: Cache FuseAlign CLI
         uses: actions/cache@v6
         with:
           path: apps/desktop/resources/fusealign/win-arm64
-          key: fusealign-win-arm64-${{ hashFiles('scripts/build-fusealign.ts') }}
+          key: fusealign-win-arm64-${{ hashFiles('scripts/build-fusealign.ts', 'packages/media/src/align.ts', 'packages/media/src/fusealign-source.ts') }}
 
       - name: Build FuseAlign CLI
         shell: pwsh
@@ -173,21 +181,18 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           bun run ffmpeg:install
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Add-Content -Path $env:GITHUB_PATH -Value $env:POSTKIT_BIN_DIR
 
       - name: Run tests
         shell: pwsh
-        run: |
-          bun run -F @postkit/desktop test
-          bun run -F @postkit/premiere test
-          bun test packages/media/src/media.test.ts
-          bun test packages/media/src/tools.test.ts
+        run: bun run test
 
       - name: Cache FuseAlign CLI
         uses: actions/cache@v6
         with:
           path: apps/desktop/resources/fusealign/win-x64
-          key: fusealign-win-x64-${{ hashFiles('scripts/build-fusealign.ts') }}
+          key: fusealign-win-x64-${{ hashFiles('scripts/build-fusealign.ts', 'packages/media/src/align.ts', 'packages/media/src/fusealign-source.ts') }}
 
       - name: Build FuseAlign CLI
         shell: pwsh

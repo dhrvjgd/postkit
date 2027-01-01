@@ -6,7 +6,7 @@ import { Effect } from "effect";
 import { ProbeError, type ToolchainError } from "./errors.js";
 import { readStreamToString, spawnProcess } from "./process.js";
 import { ToolchainService } from "./toolchain.js";
-import type { HdrType, MediaInfo, ProbeFileResult } from "./types.js";
+import type { HdrType, MediaInfo, ProbeFileResult, ToolchainPaths } from "./types.js";
 
 interface FfprobeSideData {
   side_data_type?: string;
@@ -95,6 +95,34 @@ const STILL_IMAGE_EXTENSIONS = new Set([
   ".ico",
 ]);
 
+const AUDIO_EXTENSIONS = new Set([
+  ".mp3",
+  ".flac",
+  ".m4a",
+  ".aac",
+  ".wav",
+  ".ogg",
+  ".opus",
+  ".aif",
+  ".aiff",
+  ".wma",
+]);
+
+const AUDIO_FORMAT_TOKENS = new Set(["mp3", "flac", "ogg", "wav", "aac", "aiff"]);
+
+const SDR_TRANSFERS = new Set([
+  "bt709",
+  "gamma22",
+  "gamma28",
+  "smpte170m",
+  "smpte240m",
+  "linear",
+  "iec61966-2-1",
+  "iec61966-2-4",
+  "bt2020-10",
+  "bt2020-12",
+]);
+
 function isStillImageOrAttachment(
   filePath: string,
   formatName: string | undefined,
@@ -102,19 +130,26 @@ function isStillImageOrAttachment(
   durationSeconds: number,
 ): boolean {
   if (video.disposition?.attached_pic === 1) return true;
-  const codec = (video.codec_name ?? "").toLowerCase();
-  if (IMAGE_CODECS.has(codec)) return true;
   const fmt = (formatName ?? "").toLowerCase();
   if (fmt.includes("image2") || fmt.endsWith("_pipe") || fmt === "svg_pipe" || fmt === "ico") {
     return true;
   }
   const ext = extname(filePath).toLowerCase();
   const frames = Number(video.nb_frames);
-  if (
-    STILL_IMAGE_EXTENSIONS.has(ext) &&
-    ((Number.isFinite(frames) && frames <= 1) || durationSeconds <= 0.1)
-  ) {
+  const hasSingleFrame = Number.isFinite(frames) && frames > 0 && frames <= 1;
+  const hasMultiFrame = Number.isFinite(frames) && frames > 1;
+  const hasShortDuration = durationSeconds <= 0.1;
+
+  if (STILL_IMAGE_EXTENSIONS.has(ext) && (hasSingleFrame || (!hasMultiFrame && hasShortDuration))) {
     return true;
+  }
+  const codec = (video.codec_name ?? "").toLowerCase();
+  if (IMAGE_CODECS.has(codec) && !hasMultiFrame) {
+    if (hasSingleFrame || hasShortDuration) return true;
+    const isAudioContainer =
+      AUDIO_EXTENSIONS.has(ext) ||
+      fmt.split(",").some((token) => AUDIO_FORMAT_TOKENS.has(token.trim()));
+    if (isAudioContainer) return true;
   }
   return false;
 }
@@ -148,7 +183,13 @@ function detectHdrType(stream: FfprobeStream): HdrType {
   if (transfer === "arib-std-b67") {
     return "hlg";
   }
-  if (primaries === "bt2020" || space.startsWith("bt2020") || hasHdrSideData) {
+  if (hasHdrSideData) {
+    return "bt2020";
+  }
+  if (transfer && SDR_TRANSFERS.has(transfer)) {
+    return "sdr";
+  }
+  if (primaries === "bt2020" || space.startsWith("bt2020")) {
     return "bt2020";
   }
   return "sdr";
@@ -288,6 +329,7 @@ function parseDolbyVisionProfile(sideDataList?: FfprobeSideData[]): number | nul
 const probeInternal = (
   filePath: string,
   allowAudioOnly: boolean,
+  toolchainPaths?: ToolchainPaths,
 ): Effect.Effect<MediaInfo, ProbeError | ToolchainError, ToolchainService> =>
   Effect.gen(function* () {
     const fileStats = yield* Effect.tryPromise({
@@ -307,8 +349,7 @@ const probeInternal = (
       });
     }
 
-    const toolchain = yield* ToolchainService;
-    const { ffprobePath } = yield* toolchain.ensure();
+    const { ffprobePath } = toolchainPaths ?? (yield* (yield* ToolchainService).ensure());
 
     const procResult = yield* Effect.tryPromise({
       try: async (signal) => {
@@ -351,22 +392,25 @@ const probeInternal = (
     }
 
     const streams = parsed.streams ?? [];
-    const video = streams.find(
+    const rawVideo = streams.find(
       (s) => s.codec_type === "video" && s.disposition?.attached_pic !== 1,
     );
     const audio = streams.find((s) => s.codec_type === "audio");
     const durationSeconds =
-      Number(parsed.format?.duration) || Number(video?.duration) || Number(audio?.duration) || 0;
+      Number(parsed.format?.duration) || Number(rawVideo?.duration) || Number(audio?.duration) || 0;
 
-    if (
-      video &&
-      isStillImageOrAttachment(filePath, parsed.format?.format_name, video, durationSeconds)
-    ) {
+    const isStillVideo = rawVideo
+      ? isStillImageOrAttachment(filePath, parsed.format?.format_name, rawVideo, durationSeconds)
+      : false;
+
+    if (isStillVideo && !(allowAudioOnly && audio)) {
       return yield* new ProbeError({
         filePath,
         message: allowAudioOnly ? "Not a video or audio file" : "Not a video file",
       });
     }
+
+    const video = isStillVideo ? undefined : rawVideo;
 
     const containerExt = extname(filePath).slice(1).trim().toUpperCase();
     const containerFormat =
@@ -475,10 +519,12 @@ export const probeVideos = (
 ): Effect.Effect<MediaInfo[], ProbeError | ToolchainError, ToolchainService> =>
   Effect.gen(function* () {
     const toolchain = yield* ToolchainService;
-    yield* toolchain.ensure();
-    return yield* Effect.forEach(filePaths, (filePath) => probeVideo(filePath), {
-      concurrency: 4,
-    });
+    const toolchainPaths = yield* toolchain.ensure();
+    return yield* Effect.forEach(
+      filePaths,
+      (filePath) => probeInternal(filePath, false, toolchainPaths),
+      { concurrency: 4 },
+    );
   });
 
 /**
@@ -489,11 +535,11 @@ export const probeVideosSettled = (
 ): Effect.Effect<ProbeFileResult[], ToolchainError, ToolchainService> =>
   Effect.gen(function* () {
     const toolchain = yield* ToolchainService;
-    yield* toolchain.ensure();
+    const toolchainPaths = yield* toolchain.ensure();
     return yield* Effect.forEach(
       filePaths,
       (filePath) =>
-        probeVideo(filePath).pipe(
+        probeInternal(filePath, false, toolchainPaths).pipe(
           Effect.result,
           Effect.map((outcome): ProbeFileResult => {
             if (outcome._tag === "Success") {
@@ -519,11 +565,11 @@ export const probeMediaSettled = (
 ): Effect.Effect<ProbeFileResult[], ToolchainError, ToolchainService> =>
   Effect.gen(function* () {
     const toolchain = yield* ToolchainService;
-    yield* toolchain.ensure();
+    const toolchainPaths = yield* toolchain.ensure();
     return yield* Effect.forEach(
       filePaths,
       (filePath) =>
-        probeMedia(filePath).pipe(
+        probeInternal(filePath, true, toolchainPaths).pipe(
           Effect.result,
           Effect.map((outcome): ProbeFileResult => {
             if (outcome._tag === "Success") {

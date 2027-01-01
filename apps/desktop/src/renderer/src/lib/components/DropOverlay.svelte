@@ -4,9 +4,17 @@
   import type { ToolId } from "@postkit/media/rpc";
 
   const TOOL_DROP_LABEL: Record<ToolId, { title: string; hint: string }> = {
+    workflows: {
+      title: "Add files to your workflow",
+      hint: "Drop audio or video to use local files",
+    },
     "hdr-to-sdr": {
       title: "Drop videos to convert",
       hint: "HDR or SDR video files for tone mapping",
+    },
+    "audio-cleanup": {
+      title: "Drop audio or video to clean up",
+      hint: "Extracts audio automatically for video files",
     },
     "vocal-separator": {
       title: "Drop audio or video to separate",

@@ -28,6 +28,7 @@
         flex-grow: 1;
       }
       #session,
+      #workflows,
       #actions {
         display: none;
       }
@@ -73,6 +74,13 @@
         <sp-action-button id="disconnect" quiet>Disconnect</sp-action-button>
       </div>
       <sp-divider size="small"></sp-divider>
+      <div id="workflows" class="stack">
+        <sp-detail class="muted">Timeline workflows</sp-detail>
+        <sp-body id="sequence" size="S"></sp-body>
+        <div id="recipes" class="stack"></div>
+        <sp-body id="workflow-status" size="S" class="muted"></sp-body>
+        <sp-divider size="small"></sp-divider>
+      </div>
       <sp-detail id="source" class="muted"></sp-detail>
       <sp-body id="selection"></sp-body>
       <div id="actions" class="stack">
@@ -80,6 +88,7 @@
           Sends whole source files without timeline trims or effects.
         </sp-body>
         <sp-button id="transcribe" variant="primary">Transcribe</sp-button>
+        <sp-button id="audio-cleanup" variant="primary">Audio Cleanup</sp-button>
         <sp-button id="vocal-separator" variant="primary">Separate stems</sp-button>
         <sp-button id="hdr-to-sdr" variant="primary">HDR to SDR</sp-button>
       </div>

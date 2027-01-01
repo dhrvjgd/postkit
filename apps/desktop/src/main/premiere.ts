@@ -1,5 +1,5 @@
-import { randomBytes, randomUUID } from "node:crypto";
-import { readFileSync, rmSync, writeFileSync } from "node:fs";
+import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { chmodSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 
@@ -19,6 +19,12 @@ const PORT = 47831;
 const PANEL_TIMEOUT = 7500;
 const IMPORT_TIMEOUT = 45000;
 const MAX_FILES = 100;
+const HANDOFF_TOOLS: PremiereHandoff["tool"][] = [
+  "transcribe",
+  "vocal-separator",
+  "hdr-to-sdr",
+  "audio-cleanup",
+];
 
 type Pairing = { key: string; paired: boolean; pluginVersion?: string };
 type HandoffResult = PostkitRequestParams<"finishPremiereHandoff">;
@@ -32,8 +38,18 @@ type ImportRequest = {
 
 const timelineUpdate = "Update the plugin in PostKit Settings → Premiere Pro to use the timeline.";
 
-interface PendingImport {
-  request: ImportRequest;
+type ExportRequest = {
+  id: string;
+  kind: "export";
+  projectId: string;
+  sequenceId: string;
+  outputPath: string;
+  presetPath: string;
+  scope?: "timeline" | "selected";
+};
+
+interface PendingRequest {
+  request: ImportRequest | ExportRequest;
   delivered: boolean;
   finish: (error?: string) => void;
 }
@@ -43,6 +59,14 @@ interface BridgeOptions {
   onStatus: (status: PremiereStatus) => void;
   onHandoff: (handoff: PremiereHandoff) => void;
   port?: number;
+  workflows?: {
+    panel: () => {
+      items: { id: string; name: string; selectionOnly?: boolean }[];
+      busy: boolean;
+      message: string;
+    };
+    start: (id: string, projectId: string, sequenceId: string) => void;
+  };
 }
 
 function readProject(value: unknown): PremiereProject {
@@ -73,15 +97,25 @@ async function readBody(req: IncomingMessage): Promise<Record<string, unknown>> 
   return body as Record<string, unknown>;
 }
 
+function tokensEqual(provided: string | undefined, expected: string): boolean {
+  if (typeof provided !== "string") return false;
+  const actualBuf = Buffer.from(provided, "utf8");
+  const expectedBuf = Buffer.from(expected, "utf8");
+  if (actualBuf.length !== expectedBuf.length) return false;
+  return timingSafeEqual(actualBuf, expectedBuf);
+}
+
 export class PremiereBridge {
   private servers: Server[] = [];
   private pairing?: Pairing;
   private error?: string;
   private project: PremiereProject | null = null;
   private supportsTimeline = false;
+  private supportsWorkflows = false;
+  private sequence: PremiereProject | null = null;
   private expiry?: ReturnType<typeof setTimeout>;
   private handoff?: { id: string; finish: (result: HandoffResult) => void };
-  private imports = new Map<string, PendingImport>();
+  private pending = new Map<string, PendingRequest>();
 
   constructor(private readonly options: BridgeOptions) {}
 
@@ -91,6 +125,8 @@ export class PremiereBridge {
       paired: Boolean(this.pairing?.paired),
       pluginVersion: this.pairing?.pluginVersion,
       supportsTimeline: this.supportsTimeline,
+      supportsWorkflows: this.supportsWorkflows,
+      sequence: this.sequence,
       connected: Boolean(this.expiry),
       project: this.project,
       error: this.error,
@@ -125,8 +161,17 @@ export class PremiereBridge {
   }
 
   private savePairing(pairing: Pairing) {
-    writeFileSync(this.options.configPath, JSON.stringify(pairing), { mode: 0o600 });
-    this.pairing = pairing;
+    const tempPath = `${this.options.configPath}.tmp-${randomUUID()}`;
+    try {
+      writeFileSync(tempPath, JSON.stringify(pairing), { mode: 0o600, flag: "wx" });
+      renameSync(tempPath, this.options.configPath);
+      if (process.platform !== "win32") {
+        chmodSync(this.options.configPath, 0o600);
+      }
+      this.pairing = pairing;
+    } finally {
+      rmSync(tempPath, { force: true });
+    }
   }
 
   async setEnabled(enabled: boolean): Promise<PremiereStatus> {
@@ -187,17 +232,34 @@ export class PremiereBridge {
     this.expiry = undefined;
     this.project = null;
     this.supportsTimeline = false;
-    for (const entry of this.imports.values()) {
+    this.supportsWorkflows = false;
+    this.sequence = null;
+    for (const entry of this.pending.values()) {
       // Premiere can be busy indexing files and pause its polls during an import.
       if (keepDelivered && entry.delivered) continue;
       entry.finish("Premiere Pro disconnected. Check your project before sending again.");
     }
   }
 
+  // An immediate sequence export blocks UXP polling. Preserve the connection
+  // while the delivered render is pending. Its own timeout still applies.
+  private armExpiry() {
+    clearTimeout(this.expiry);
+    this.expiry = setTimeout(() => {
+      for (const entry of this.pending.values()) {
+        if (entry.delivered && "kind" in entry.request) return this.armExpiry();
+      }
+      this.disconnect(true);
+      this.options.onStatus(this.status);
+    }, PANEL_TIMEOUT);
+  }
+
   private poll(
     project: PremiereProject | null,
     reportedVersion: unknown,
     supportsTimeline: boolean,
+    supportsWorkflows: boolean,
+    sequence: PremiereProject | null,
   ) {
     const pairing = this.pairing;
     const pluginVersion = isPluginVersion(reportedVersion)
@@ -207,6 +269,9 @@ export class PremiereBridge {
     const changed =
       versionChanged ||
       this.supportsTimeline !== supportsTimeline ||
+      this.supportsWorkflows !== supportsWorkflows ||
+      this.sequence?.id !== sequence?.id ||
+      this.sequence?.name !== sequence?.name ||
       !this.expiry ||
       this.project?.id !== project?.id ||
       this.project?.name !== project?.name;
@@ -215,14 +280,12 @@ export class PremiereBridge {
     }
     this.project = project;
     this.supportsTimeline = supportsTimeline;
-    clearTimeout(this.expiry);
-    this.expiry = setTimeout(() => {
-      this.disconnect(true);
-      this.options.onStatus(this.status);
-    }, PANEL_TIMEOUT);
+    this.supportsWorkflows = supportsWorkflows;
+    this.sequence = sequence;
+    this.armExpiry();
     if (changed) this.options.onStatus(this.status);
 
-    for (const entry of this.imports.values()) {
+    for (const entry of this.pending.values()) {
       // Deliver only once. A lost acknowledgement must never cause a second import.
       if (entry.delivered) continue;
       if (entry.request.projectId !== project?.id) {
@@ -230,7 +293,14 @@ export class PremiereBridge {
         continue;
       }
       // Older panels silently ignore extra fields. Never let one acknowledge a timeline edit.
-      if (entry.request.timeline && !supportsTimeline) {
+      if ("kind" in entry.request) {
+        if (!supportsWorkflows || sequence?.id !== entry.request.sequenceId) {
+          entry.finish(
+            "The active Premiere Pro sequence or panel changed. Run the workflow again.",
+          );
+          continue;
+        }
+      } else if (entry.request.timeline && !supportsTimeline) {
         entry.finish(timelineUpdate);
         continue;
       }
@@ -253,22 +323,60 @@ export class PremiereBridge {
     if (this.project?.id !== projectId) throw new Error("The active Premiere Pro project changed.");
     const insert = timeline === true && !("outputPaths" in output);
     if (insert && !this.supportsTimeline) throw new Error(timelineUpdate);
-    const id = randomUUID();
+    return this.queue({
+      id: randomUUID(),
+      projectId,
+      filePaths,
+      destination,
+      timeline: insert || undefined,
+    });
+  }
+
+  async importWorkflow(projectId: string, filePaths: string[], destination: PremiereDestination) {
+    if (!Array.isArray(filePaths) || filePaths.length === 0) {
+      throw new Error("No files to import.");
+    }
+    await Promise.all(filePaths.map(checkMediaFile));
+    if (this.project?.id !== projectId) throw new Error("The active Premiere Pro project changed.");
+    return this.queue({ id: randomUUID(), projectId, filePaths, destination });
+  }
+
+  async exportAudio(request: Omit<ExportRequest, "kind" | "id">, signal: AbortSignal) {
+    if (
+      !this.supportsWorkflows ||
+      this.project?.id !== request.projectId ||
+      this.sequence?.id !== request.sequenceId
+    ) {
+      throw new Error("Connect the updated Premiere panel and open the original sequence.");
+    }
+    signal.throwIfAborted();
+    return this.queue({ ...request, id: randomUUID(), kind: "export" }, signal);
+  }
+
+  private queue(request: ImportRequest | ExportRequest, signal?: AbortSignal): Promise<void> {
+    const { id } = request;
+    const exporting = "kind" in request;
     return new Promise((resolve, reject) => {
+      const cancel = () => finish("Workflow cancelled.");
       const finish = (error?: string) => {
         clearTimeout(timeout);
-        this.imports.delete(id);
+        signal?.removeEventListener("abort", cancel);
+        this.pending.delete(id);
         if (error) reject(new Error(error));
         else resolve();
       };
-      const timeout = setTimeout(() => {
-        finish("No confirmation from Premiere Pro. Check your project before sending again.");
-      }, IMPORT_TIMEOUT);
-      this.imports.set(id, {
-        request: { id, projectId, filePaths, destination, timeline: insert || undefined },
-        delivered: false,
-        finish,
-      });
+      const timeout = setTimeout(
+        () => {
+          finish(
+            exporting
+              ? "Premiere Pro did not finish exporting audio."
+              : "No confirmation from Premiere Pro. Check your project before sending again.",
+          );
+        },
+        exporting ? 30 * 60 * 1000 : IMPORT_TIMEOUT,
+      );
+      this.pending.set(id, { request, delivered: false, finish });
+      signal?.addEventListener("abort", cancel, { once: true });
     });
   }
 
@@ -277,11 +385,10 @@ export class PremiereBridge {
   }
 
   private async receive(body: Record<string, unknown>) {
-    const { tool, filePaths } = body;
+    const { filePaths } = body;
     const project = readProject(body.project);
-    if (tool !== "transcribe" && tool !== "vocal-separator" && tool !== "hdr-to-sdr") {
-      throw new Error("Unknown PostKit tool.");
-    }
+    const tool = HANDOFF_TOOLS.find((name) => name === body.tool);
+    if (!tool) throw new Error("Unknown PostKit tool.");
     if (!Array.isArray(filePaths) || !filePaths.length || filePaths.length > MAX_FILES) {
       throw new Error(`Select between 1 and ${MAX_FILES} files.`);
     }
@@ -330,11 +437,12 @@ export class PremiereBridge {
       return reply(400, { error: "Expected a JSON POST request." });
     }
     const pairing = this.pairing;
-    if (!pairing || req.headers.authorization !== `Bearer ${pairing.key}`) {
+    if (!pairing || !tokensEqual(req.headers.authorization, `Bearer ${pairing.key}`)) {
       return reply(401, { error: "Copy the pairing key from PostKit Settings and reconnect." });
     }
     try {
       const body = await readBody(req);
+      if (!this.port) return reply(503, { error: "Premiere Pro integration is disabled." });
       if (this.pairing?.key !== pairing.key) throw new Error("Pairing was revoked.");
       switch (req.url) {
         case "/v1/poll":
@@ -343,16 +451,37 @@ export class PremiereBridge {
               body.project === null ? null : readProject(body.project),
               body.pluginVersion,
               body.supportsTimeline === true,
+              body.supportsWorkflows === true,
+              body.supportsWorkflows === true && body.sequence ? readProject(body.sequence) : null,
             ),
+            handoffTools: body.pluginVersion ? HANDOFF_TOOLS : undefined,
+            workflows:
+              body.supportsWorkflows === true ? this.options.workflows?.panel() : undefined,
           });
+        case "/v1/workflow": {
+          if (
+            !this.options.workflows ||
+            !this.supportsWorkflows ||
+            !this.project ||
+            !this.sequence ||
+            body.projectId !== this.project.id ||
+            body.sequenceId !== this.sequence.id ||
+            typeof body.id !== "string"
+          ) {
+            throw new Error("Check the active project and sequence before running the workflow.");
+          }
+          this.options.workflows.start(body.id, this.project.id, this.sequence.id);
+          return reply(200, { ok: true });
+        }
         case "/v1/send":
           return reply(200, await this.receive(body));
         case "/v1/result": {
-          const entry = typeof body.id === "string" && this.imports.get(body.id);
+          const entry = typeof body.id === "string" && this.pending.get(body.id);
           if (!entry || !entry.delivered)
-            return reply(404, { error: "Import is no longer pending." });
+            return reply(404, { error: "Request is no longer pending." });
           if (body.error !== undefined && typeof body.error !== "string")
             throw new Error("Invalid result.");
+          if ("kind" in entry.request) this.armExpiry();
           entry.finish(body.error);
           return reply(200, { ok: true });
         }

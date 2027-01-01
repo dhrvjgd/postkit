@@ -1,47 +1,58 @@
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 
 import { electronApp, is, optimizer } from "@electron-toolkit/utils";
 import {
+  type BatchCleanupOptions,
+  type BatchCleanupResult,
   type BatchConvertOptions,
   type BatchConvertResult,
   type BatchSeparateOptions,
   type BatchTranscribeOptions,
   type BatchTranscribeResult,
+  cleanupBatchMedia,
   cleanupLegacyManagedBinDir,
+  type CleanupModelId,
   convertBatchHdrToSdr,
   deleteAlignerModel,
+  deleteCleanupModel,
   deleteSeparationModel,
+  deleteStoredModel,
   deleteWhisperModel,
   downloadAlignerModel,
+  downloadCleanupModel,
   downloadSeparationModel,
   downloadWhisperModel,
   ensureBsRoformerBinary,
+  ensureCrispAsrBinary,
   ensureFuseAlignBinary,
   ensureToolchain,
   ensureWhisperBinary,
+  getAudioCleanupStatus,
+  getStorageStatus,
   getToolchainStatus,
   getTranscribeStatus,
   getVocalSeparatorStatus,
   isTranscriptFilePath,
   type ProbeFileResult,
   probeMediaSettled,
-  probeVideosSettled,
   readTranscriptFile,
   resolveManagedBinDir,
   type SeparationModelId,
   ToolchainLive,
   transcribeBatchMedia,
   uninstallBsRoformerBinary,
+  uninstallCrispAsrBinary,
   uninstallWhisperBinary,
   validateToolchainPaths,
   validateToolchainSelection,
   type WhisperModelId,
 } from "@postkit/media";
 import {
+  type DownloadTarget,
   POSTKIT_EVENT_CHANNEL,
   POSTKIT_REQUEST_CHANNEL,
   type PostkitEventName,
@@ -71,6 +82,8 @@ import { PremiereReleases } from "./premiere-release.js";
 import { PremiereBridge } from "./premiere.js";
 import type { SeparateWorkerEvent } from "./separate-worker.js";
 import { createAppUpdaterController } from "./updater.js";
+import { renderInWorker } from "./workflow-process.js";
+import { Workflows } from "./workflows.js";
 
 if (process.platform === "linux" && !process.env["GTK_USE_PORTAL"]) {
   process.env["GTK_USE_PORTAL"] = "1";
@@ -84,13 +97,95 @@ const DEFAULT_WINDOW_HEIGHT = 720;
 
 type AppUpdaterController = ReturnType<typeof createAppUpdaterController>;
 
+interface SeparationWorkerEntry {
+  worker: UtilityProcess;
+  finished: boolean;
+  cancelling: boolean;
+  killTimer?: ReturnType<typeof setTimeout>;
+  exitPromise: Promise<void>;
+}
+
 const activeJobs = new Map<string, EffectFiber.Fiber<unknown, unknown>>();
-const activeSeparationWorkers = new Map<
-  string,
-  { worker: UtilityProcess; finished: boolean; cancelling: boolean }
->();
+const activeDownloads = new Map<DownloadTarget, AbortController>();
+let settingUpToolchain = false;
+const activeSeparationWorkers = new Map<string, SeparationWorkerEntry>();
+
+async function runToolchainSetup<T>(task: () => Promise<T>): Promise<T> {
+  if (settingUpToolchain) {
+    throw new Error("FFmpeg installation is already in progress.");
+  }
+  settingUpToolchain = true;
+  try {
+    return await task();
+  } finally {
+    settingUpToolchain = false;
+  }
+}
+
+function assertNotUpdating(controller: AppUpdaterController): void {
+  const phase = controller.currentState().phase;
+  if (phase === "downloading" || phase === "installing") {
+    throw new Error("Wait for the app update to finish.");
+  }
+}
+
+function assertNoActiveJobs(
+  message = "Finish or cancel active jobs before deleting models.",
+): void {
+  if (hasActiveJobs()) {
+    throw new Error(message);
+  }
+}
+
+function requestSeparationCancel(entry: SeparationWorkerEntry): void {
+  if (entry.cancelling) return;
+  entry.cancelling = true;
+  try {
+    entry.worker.postMessage({ type: "cancel" });
+  } catch {
+    // Worker may already have exited.
+  }
+  entry.killTimer = setTimeout(() => {
+    try {
+      entry.worker.kill();
+    } catch {
+      // Worker may already have exited.
+    }
+  }, 1500);
+  entry.killTimer.unref?.();
+}
+
+async function stopAllSeparationWorkers(): Promise<void> {
+  const pending: Promise<void>[] = [];
+  for (const entry of activeSeparationWorkers.values()) {
+    requestSeparationCancel(entry);
+    pending.push(entry.exitPromise);
+  }
+  if (pending.length > 0) {
+    await Promise.allSettled(pending);
+  }
+}
+
+async function runCancellableDownload<T>(
+  target: DownloadTarget,
+  task: (signal: AbortSignal) => Promise<T>,
+): Promise<T> {
+  if (activeDownloads.has(target)) {
+    throw new Error("A download is already in progress.");
+  }
+  const controller = new AbortController();
+  activeDownloads.set(target, controller);
+  try {
+    return await task(controller.signal);
+  } finally {
+    if (activeDownloads.get(target) === controller) {
+      activeDownloads.delete(target);
+    }
+  }
+}
 
 let mainWindow: BrowserWindow | null = null;
+let workflows: Workflows;
 let updaterController: AppUpdaterController | null = null;
 let updateCheckTimer: ReturnType<typeof setInterval> | null = null;
 const hasExternalFfmpegEnv = Boolean(
@@ -142,13 +237,34 @@ async function applySavedToolchainConfig(): Promise<void> {
   }
 }
 
-async function saveToolchainConfig(ffmpegPath: string, ffprobePath: string): Promise<void> {
-  const payload: SavedToolchainConfig = { ffmpegPath, ffprobePath };
-  await writeFile(getSavedToolchainConfigPath(), JSON.stringify(payload, null, 2), "utf8");
-  if (!hasExternalFfmpegEnv) {
-    process.env["POSTKIT_FFMPEG_PATH"] = ffmpegPath;
-    process.env["POSTKIT_FFPROBE_PATH"] = ffprobePath;
+async function saveToolchainConfig(
+  ffmpegPath: string,
+  ffprobePath: string,
+  options?: { allowDuringToolchainSetup?: boolean },
+): Promise<void> {
+  if (hasExternalFfmpegEnv) {
+    throw new Error(
+      "FFmpeg paths are overridden by POSTKIT_FFMPEG_PATH or POSTKIT_FFPROBE_PATH environment variables.",
+    );
   }
+  const busy = options?.allowDuringToolchainSetup
+    ? activeJobs.size > 0 || activeSeparationWorkers.size > 0 || Boolean(workflows?.busy)
+    : hasActiveJobs();
+  if (busy) {
+    throw new Error("Finish or cancel active jobs before changing FFmpeg.");
+  }
+  const configPath = getSavedToolchainConfigPath();
+  await mkdir(dirname(configPath), { recursive: true });
+  const tempPath = `${configPath}.tmp-${randomUUID()}`;
+  const payload: SavedToolchainConfig = { ffmpegPath, ffprobePath };
+  try {
+    await writeFile(tempPath, JSON.stringify(payload, null, 2), "utf8");
+    await rename(tempPath, configPath);
+  } finally {
+    await rm(tempPath, { force: true }).catch(() => {});
+  }
+  process.env["POSTKIT_FFMPEG_PATH"] = ffmpegPath;
+  process.env["POSTKIT_FFPROBE_PATH"] = ffprobePath;
 }
 
 async function clearSavedToolchainConfig(): Promise<void> {
@@ -191,20 +307,27 @@ function sendEvent<K extends PostkitEventName>(event: K, payload: PostkitEventPa
   }
 }
 
+function hasActiveJobs() {
+  return (
+    activeJobs.size > 0 ||
+    activeSeparationWorkers.size > 0 ||
+    activeDownloads.size > 0 ||
+    settingUpToolchain ||
+    Boolean(workflows?.busy)
+  );
+}
+
 function cancelAllActiveJobs(): void {
+  workflows?.cancel();
+  for (const controller of activeDownloads.values()) {
+    controller.abort();
+  }
   for (const [jobId, fiber] of activeJobs.entries()) {
     activeJobs.delete(jobId);
     Effect.runFork(Fiber.interrupt(fiber));
   }
-  for (const [jobId, entry] of activeSeparationWorkers.entries()) {
-    activeSeparationWorkers.delete(jobId);
-    entry.cancelling = true;
-    try {
-      entry.worker.postMessage({ type: "cancel" });
-      entry.worker.kill();
-    } catch {
-      // Worker may already have exited.
-    }
+  for (const entry of activeSeparationWorkers.values()) {
+    requestSeparationCancel(entry);
   }
 }
 
@@ -219,6 +342,13 @@ function formatCauseMessage(cause: EffectCause.Cause<unknown>): string {
     return squashed.message;
   }
   return Cause.pretty(cause);
+}
+
+function reportBatchStop(jobId: string, cause: EffectCause.Cause<unknown>) {
+  sendEvent("batchStopped", {
+    jobId,
+    error: Cause.hasInterruptsOnly(cause) ? undefined : formatCauseMessage(cause),
+  });
 }
 
 function showNotification(title: string, body: string): void {
@@ -275,6 +405,24 @@ function registerIpcHandlers(controller: AppUpdaterController, premiere: Premier
     POSTKIT_REQUEST_CHANNEL,
     async (_event, requestName: PostkitRequestName, params: unknown) => {
       switch (requestName) {
+        case "getWorkflows":
+          return workflows.state;
+        case "saveWorkflow":
+          return workflows.save(params as PostkitRequestParams<"saveWorkflow">);
+        case "deleteWorkflow":
+          return workflows.delete((params as PostkitRequestParams<"deleteWorkflow">).id);
+        case "startWorkflow":
+          return workflows.start(params as PostkitRequestParams<"startWorkflow">);
+        case "cancelWorkflow":
+          return workflows.cancel((params as PostkitRequestParams<"cancelWorkflow">).id);
+        case "pickWavPreset": {
+          const result = await openDialog({
+            title: "Choose a Premiere Waveform Audio preset",
+            properties: ["openFile"],
+            filters: [{ name: "Premiere export preset", extensions: ["epr"] }],
+          });
+          return result.filePaths[0] ?? null;
+        }
         case "getPremiereStatus":
           return premiere.status;
 
@@ -311,33 +459,45 @@ function registerIpcHandlers(controller: AppUpdaterController, premiere: Premier
           return Effect.runPromise(getToolchainStatus());
 
         case "ensureToolchain": {
+          assertNotUpdating(controller);
           const { targetDir } = (params ?? {}) as { targetDir?: string };
           const normalizedTarget = targetDir?.trim() ? normalizeNativePath(targetDir) : undefined;
-          const installed = await Effect.runPromise(
-            ensureToolchain(
-              (progress) => {
-                sendEvent("toolchainProgress", progress);
-              },
-              normalizedTarget ? { targetDir: normalizedTarget } : undefined,
-            ),
-          );
-
-          const defaultDir = normalizeNativePath(resolveManagedBinDir());
-          const installedDir = normalizeNativePath(dirname(installed.ffmpegPath));
-          if (normalizedTarget || installedDir !== defaultDir) {
-            await saveToolchainConfig(installed.ffmpegPath, installed.ffprobePath);
-          } else {
-            await clearSavedToolchainConfig();
+          if (hasExternalFfmpegEnv && normalizedTarget) {
+            throw new Error(
+              "FFmpeg paths are overridden by POSTKIT_FFMPEG_PATH or POSTKIT_FFPROBE_PATH environment variables.",
+            );
           }
+          return runToolchainSetup(async () => {
+            const installed = await Effect.runPromise(
+              ensureToolchain(
+                (progress) => {
+                  sendEvent("toolchainProgress", progress);
+                },
+                normalizedTarget ? { targetDir: normalizedTarget } : undefined,
+              ),
+            );
 
-          await Effect.runPromise(
-            cleanupLegacyManagedBinDir({
-              ffmpegPath: installed.ffmpegPath,
-              ffprobePath: installed.ffprobePath,
-            }),
-          );
+            if (!hasExternalFfmpegEnv) {
+              const defaultDir = normalizeNativePath(resolveManagedBinDir());
+              const installedDir = normalizeNativePath(dirname(installed.ffmpegPath));
+              if (normalizedTarget || installedDir !== defaultDir) {
+                await saveToolchainConfig(installed.ffmpegPath, installed.ffprobePath, {
+                  allowDuringToolchainSetup: true,
+                });
+              } else {
+                await clearSavedToolchainConfig();
+              }
+            }
 
-          return Effect.runPromise(getToolchainStatus());
+            await Effect.runPromise(
+              cleanupLegacyManagedBinDir({
+                ffmpegPath: installed.ffmpegPath,
+                ffprobePath: installed.ffprobePath,
+              }),
+            );
+
+            return Effect.runPromise(getToolchainStatus());
+          });
         }
 
         case "pickToolchainInstallDir": {
@@ -392,20 +552,6 @@ function registerIpcHandlers(controller: AppUpdaterController, premiere: Premier
           }
         }
 
-        case "pickInputFiles": {
-          const result = await openDialog({
-            defaultPath: homedir(),
-            properties: ["openFile", "multiSelections"],
-          });
-          if (result.canceled || result.filePaths.length === 0) return [];
-
-          const results = await Effect.runPromise(
-            probeVideosSettled(result.filePaths).pipe(Effect.provide(ToolchainLive)),
-          );
-          notifyRejectedFiles(results, false);
-          return results;
-        }
-
         case "pickMediaFiles": {
           const result = await openDialog({
             defaultPath: homedir(),
@@ -453,17 +599,6 @@ function registerIpcHandlers(controller: AppUpdaterController, premiere: Premier
           return Effect.runPromise(readTranscriptFile(filePath));
         }
 
-        case "probeFiles": {
-          const { filePaths } = (params ?? {}) as { filePaths?: string[] };
-          if (!Array.isArray(filePaths) || filePaths.length === 0) return [];
-
-          const results = await Effect.runPromise(
-            probeVideosSettled(filePaths).pipe(Effect.provide(ToolchainLive)),
-          );
-          notifyRejectedFiles(results, false);
-          return results;
-        }
-
         case "probeMediaFiles": {
           const { filePaths } = (params ?? {}) as { filePaths?: string[] };
           if (!Array.isArray(filePaths) || filePaths.length === 0) return [];
@@ -486,6 +621,7 @@ function registerIpcHandlers(controller: AppUpdaterController, premiere: Premier
         }
 
         case "startBatchConversion": {
+          assertNotUpdating(controller);
           const options = params as BatchConvertOptions;
           const jobId = randomUUID();
 
@@ -513,11 +649,7 @@ function registerIpcHandlers(controller: AppUpdaterController, premiere: Premier
               sendEvent("batchComplete", { jobId, ...exit.value });
               return;
             }
-            const cancelled = Cause.hasInterruptsOnly(exit.cause);
-            sendEvent("batchCancelled", {
-              jobId,
-              message: cancelled ? "Conversion cancelled" : formatCauseMessage(exit.cause),
-            });
+            reportBatchStop(jobId, exit.cause);
           });
 
           return { jobId };
@@ -528,51 +660,167 @@ function registerIpcHandlers(controller: AppUpdaterController, premiere: Premier
           return cancelJobById(jobId);
         }
 
+        case "getAudioCleanupStatus":
+          return Effect.runPromise(getAudioCleanupStatus());
+
+        case "ensureCrispAsrBinary":
+          assertNotUpdating(controller);
+          return runCancellableDownload("cleanup", (signal) =>
+            Effect.runPromise(
+              ensureCrispAsrBinary((progress) => {
+                sendEvent("cleanupSetupProgress", progress);
+              }, signal),
+            ),
+          );
+
+        case "downloadCleanupModel": {
+          assertNotUpdating(controller);
+          const { modelId } = params as { modelId: CleanupModelId };
+          return runCancellableDownload("cleanup", (signal) =>
+            Effect.runPromise(
+              downloadCleanupModel(
+                modelId,
+                (progress) => {
+                  sendEvent("cleanupSetupProgress", progress);
+                },
+                signal,
+              ),
+            ),
+          );
+        }
+
+        case "cancelDownload": {
+          const { target } = params as { target: DownloadTarget };
+          const controller = activeDownloads.get(target);
+          if (!controller) return { cancelled: false };
+          controller.abort();
+          return { cancelled: true };
+        }
+
+        case "deleteCleanupModel": {
+          assertNoActiveJobs();
+          const { modelId } = params as { modelId: CleanupModelId };
+          return Effect.runPromise(deleteCleanupModel(modelId));
+        }
+
+        case "uninstallCrispAsrBinary":
+          assertNoActiveJobs();
+          return Effect.runPromise(uninstallCrispAsrBinary());
+
+        case "startBatchCleanup": {
+          assertNotUpdating(controller);
+          const options = params as BatchCleanupOptions;
+          const jobId = randomUUID();
+
+          const fiber = Effect.runFork(
+            cleanupBatchMedia(options, {
+              onItemStart: (itemId) => {
+                sendEvent("cleanupItemStart", { jobId, itemId });
+              },
+              onItemProgress: (itemId, progress) => {
+                sendEvent("cleanupItemProgress", { jobId, itemId, ...progress });
+              },
+              onItemComplete: (itemId, result) => {
+                sendEvent("cleanupItemComplete", { jobId, itemId, ...result });
+              },
+              onItemError: (itemId, message) => {
+                sendEvent("cleanupItemError", { jobId, itemId, message });
+              },
+            }).pipe(Effect.provide(ToolchainLive)),
+          );
+
+          activeJobs.set(jobId, fiber);
+          fiber.addObserver((exit: EffectExit.Exit<BatchCleanupResult, unknown>) => {
+            activeJobs.delete(jobId);
+            if (Exit.isSuccess(exit)) {
+              sendEvent("cleanupBatchComplete", { jobId, ...exit.value });
+              return;
+            }
+            reportBatchStop(jobId, exit.cause);
+          });
+
+          return { jobId };
+        }
+
+        case "cancelCleanup": {
+          const { jobId } = (params ?? {}) as { jobId?: string };
+          return cancelJobById(jobId);
+        }
+
+        case "getStorageStatus":
+          return Effect.runPromise(getStorageStatus());
+
+        case "deleteStoredModel": {
+          assertNoActiveJobs();
+          const { filePath } = params as { filePath: string };
+          return Effect.runPromise(deleteStoredModel(filePath));
+        }
+
         case "getTranscribeStatus":
           return Effect.runPromise(getTranscribeStatus());
 
         case "ensureWhisperBinary":
-          return Effect.runPromise(
-            ensureWhisperBinary((progress) => {
-              sendEvent("whisperSetupProgress", progress);
-            }),
+          assertNotUpdating(controller);
+          return runCancellableDownload("whisper", (signal) =>
+            Effect.runPromise(
+              ensureWhisperBinary((progress) => {
+                sendEvent("whisperSetupProgress", progress);
+              }, signal),
+            ),
           );
 
         case "uninstallWhisperBinary":
+          assertNoActiveJobs();
           return Effect.runPromise(uninstallWhisperBinary());
 
         case "downloadWhisperModel": {
+          assertNotUpdating(controller);
           const { modelId } = params as { modelId: WhisperModelId };
-          return Effect.runPromise(
-            downloadWhisperModel(modelId, (progress) => {
-              sendEvent("whisperSetupProgress", progress);
-            }),
+          return runCancellableDownload("whisper", (signal) =>
+            Effect.runPromise(
+              downloadWhisperModel(
+                modelId,
+                (progress) => {
+                  sendEvent("whisperSetupProgress", progress);
+                },
+                signal,
+              ),
+            ),
           );
         }
 
         case "deleteWhisperModel": {
+          assertNoActiveJobs();
           const { modelId } = params as { modelId: WhisperModelId };
           return Effect.runPromise(deleteWhisperModel(modelId));
         }
 
         case "ensureFuseAlignBinary":
-          return Effect.runPromise(
-            ensureFuseAlignBinary((progress) => {
-              sendEvent("whisperSetupProgress", progress);
-            }),
+          assertNotUpdating(controller);
+          return runCancellableDownload("aligner", (signal) =>
+            Effect.runPromise(
+              ensureFuseAlignBinary((progress) => {
+                sendEvent("whisperSetupProgress", progress);
+              }, signal),
+            ),
           );
 
         case "downloadAlignerModel":
-          return Effect.runPromise(
-            downloadAlignerModel((progress) => {
-              sendEvent("whisperSetupProgress", progress);
-            }),
+          assertNotUpdating(controller);
+          return runCancellableDownload("aligner", (signal) =>
+            Effect.runPromise(
+              downloadAlignerModel((progress) => {
+                sendEvent("whisperSetupProgress", progress);
+              }, signal),
+            ),
           );
 
         case "deleteAlignerModel":
+          assertNoActiveJobs();
           return Effect.runPromise(deleteAlignerModel());
 
         case "startBatchTranscribe": {
+          assertNotUpdating(controller);
           const options = params as BatchTranscribeOptions;
           const jobId = randomUUID();
 
@@ -600,11 +848,7 @@ function registerIpcHandlers(controller: AppUpdaterController, premiere: Premier
               sendEvent("transcribeBatchComplete", { jobId, ...exit.value });
               return;
             }
-            const cancelled = Cause.hasInterruptsOnly(exit.cause);
-            sendEvent("transcribeBatchCancelled", {
-              jobId,
-              message: cancelled ? "Transcription cancelled" : formatCauseMessage(exit.cause),
-            });
+            reportBatchStop(jobId, exit.cause);
           });
 
           return { jobId };
@@ -619,44 +863,62 @@ function registerIpcHandlers(controller: AppUpdaterController, premiere: Premier
           return Effect.runPromise(getVocalSeparatorStatus());
 
         case "ensureBsRoformerBinary":
-          return Effect.runPromise(
-            ensureBsRoformerBinary((progress) => {
-              sendEvent("separationSetupProgress", progress);
-            }),
+          assertNotUpdating(controller);
+          return runCancellableDownload("separation", (signal) =>
+            Effect.runPromise(
+              ensureBsRoformerBinary((progress) => {
+                sendEvent("separationSetupProgress", progress);
+              }, signal),
+            ),
           );
 
         case "uninstallBsRoformerBinary":
+          assertNoActiveJobs();
           return Effect.runPromise(uninstallBsRoformerBinary());
 
         case "downloadSeparationModel": {
+          assertNotUpdating(controller);
           const { modelId } = params as { modelId: SeparationModelId };
-          return Effect.runPromise(
-            downloadSeparationModel(modelId, (progress) => {
-              sendEvent("separationSetupProgress", progress);
-            }),
+          return runCancellableDownload("separation", (signal) =>
+            Effect.runPromise(
+              downloadSeparationModel(
+                modelId,
+                (progress) => {
+                  sendEvent("separationSetupProgress", progress);
+                },
+                signal,
+              ),
+            ),
           );
         }
 
         case "deleteSeparationModel": {
+          assertNoActiveJobs();
           const { modelId } = params as { modelId: SeparationModelId };
           return Effect.runPromise(deleteSeparationModel(modelId));
         }
 
         case "startBatchSeparation": {
+          assertNotUpdating(controller);
           const options = params as BatchSeparateOptions;
           const jobId = randomUUID();
           const workerPath = join(__dirname, "separate-worker.js");
           const worker = utilityProcess.fork(workerPath, [], {
             serviceName: "PostKit Stem Separator",
           });
-          const entry = { worker, finished: false, cancelling: false };
+          const { promise: exitPromise, resolve: resolveExit } = Promise.withResolvers<void>();
+          const entry: SeparationWorkerEntry = {
+            worker,
+            finished: false,
+            cancelling: false,
+            exitPromise,
+          };
           activeSeparationWorkers.set(jobId, entry);
 
-          const finishWithError = (_cancelled: boolean, message: string) => {
+          const finishStopped = (error?: string) => {
             if (entry.finished) return;
             entry.finished = true;
-            activeSeparationWorkers.delete(jobId);
-            sendEvent("separateBatchCancelled", { jobId, message });
+            sendEvent("batchStopped", { jobId, error });
           };
 
           worker.on("message", (raw: unknown) => {
@@ -678,28 +940,32 @@ function registerIpcHandlers(controller: AppUpdaterController, premiere: Premier
               case "batchComplete":
                 if (entry.finished) return;
                 entry.finished = true;
-                activeSeparationWorkers.delete(jobId);
                 sendEvent("separateBatchComplete", { jobId, ...msg.result });
                 break;
               case "batchError":
-                finishWithError(msg.cancelled, msg.message);
+                finishStopped(msg.cancelled ? undefined : msg.message);
                 break;
             }
           });
 
           worker.on("exit", (code) => {
+            if (entry.killTimer) {
+              clearTimeout(entry.killTimer);
+              entry.killTimer = undefined;
+            }
+            activeSeparationWorkers.delete(jobId);
             if (!entry.finished) {
               if (entry.cancelling) {
-                finishWithError(true, "Separation cancelled");
+                finishStopped();
               } else {
-                finishWithError(
-                  false,
+                finishStopped(
                   code === 0
                     ? "Separation worker exited unexpectedly"
                     : `Separation worker exited with code ${code}`,
                 );
               }
             }
+            resolveExit();
           });
 
           worker.postMessage({ type: "start", options });
@@ -711,22 +977,8 @@ function registerIpcHandlers(controller: AppUpdaterController, premiere: Premier
           if (!jobId) return { cancelled: false };
           const entry = activeSeparationWorkers.get(jobId);
           if (!entry) return cancelJobById(jobId);
-          entry.cancelling = true;
-          try {
-            entry.worker.postMessage({ type: "cancel" });
-          } catch {
-            // Already exited.
-          }
-          const killTimer = setTimeout(() => {
-            if (!entry.finished) {
-              try {
-                entry.worker.kill();
-              } catch {
-                // Already exited.
-              }
-            }
-          }, 1500);
-          killTimer.unref?.();
+          if (entry.finished) return { cancelled: false };
+          requestSeparationCancel(entry);
           return { cancelled: true };
         }
 
@@ -750,9 +1002,6 @@ function registerIpcHandlers(controller: AppUpdaterController, premiere: Premier
 
         case "getUpdateState":
           return controller.getState();
-
-        case "checkForUpdate":
-          return controller.checkForUpdate();
 
         case "downloadAndInstallUpdate":
           return controller.downloadAndInstall();
@@ -811,7 +1060,9 @@ function createWindow(): void {
   });
 
   window.on("close", () => {
-    cancelAllActiveJobs();
+    if (process.platform !== "darwin") {
+      cancelAllActiveJobs();
+    }
   });
 
   window.on("closed", () => {
@@ -883,7 +1134,7 @@ if (!hasSingleInstanceLock) {
 
     updaterController = createAppUpdaterController({
       updater: createElectronUpdaterBackend(),
-      hasActiveJobs: () => activeJobs.size > 0 || activeSeparationWorkers.size > 0,
+      hasActiveJobs,
       onStateChange: (nextState) => {
         sendEvent("appUpdateState", nextState);
       },
@@ -897,6 +1148,10 @@ if (!hasSingleInstanceLock) {
     const premiere = new PremiereBridge({
       configPath: join(app.getPath("userData"), "premiere.json"),
       onStatus: (status) => sendEvent("premiereStatus", status),
+      workflows: {
+        panel: () => workflows.panel(),
+        start: (id, projectId, sequenceId) => workflows.startSaved(id, projectId, sequenceId),
+      },
       onHandoff: (handoff) => {
         if (!mainWindow || mainWindow.isDestroyed()) createWindow();
         const window = mainWindow!;
@@ -908,6 +1163,14 @@ if (!hasSingleInstanceLock) {
           window.webContents.once("did-finish-load", deliver);
         else deliver();
       },
+    });
+    workflows = new Workflows({
+      config: join(app.getPath("userData"), "workflows.json"),
+      defaultOutput: join(app.getPath("downloads"), "PostKit"),
+      premiere,
+      render: renderInWorker,
+      publish: (run) => sendEvent("workflowRun", run),
+      updating: () => ["downloading", "installing"].includes(controller.currentState().phase),
     });
     registerIpcHandlers(controller, premiere);
     app.once("before-quit", () => premiere.close());
@@ -932,11 +1195,7 @@ if (!hasSingleInstanceLock) {
 
     void controller.checkForUpdate().catch(() => {});
     updateCheckTimer = setInterval(() => {
-      if (
-        activeJobs.size === 0 &&
-        activeSeparationWorkers.size === 0 &&
-        controller.currentState().phase === "idle"
-      ) {
+      if (!hasActiveJobs() && controller.currentState().phase === "idle") {
         void controller.checkForUpdate().catch(() => {});
       }
     }, UPDATE_CHECK_INTERVAL_MS);
@@ -949,8 +1208,19 @@ if (!hasSingleInstanceLock) {
     });
   });
 
-  app.on("before-quit", () => {
+  let isQuitting = false;
+  app.on("before-quit", (event) => {
     cancelAllActiveJobs();
+    // Allow workers to stop FFmpeg and release scratch directories gracefully.
+    if (!isQuitting && (workflows?.busy || activeSeparationWorkers.size > 0)) {
+      event.preventDefault();
+      isQuitting = true;
+      void Promise.allSettled([
+        workflows?.busy ? workflows.stop() : Promise.resolve(),
+        stopAllSeparationWorkers(),
+      ]).then(() => app.quit());
+      return;
+    }
     updaterController?.dispose();
     if (updateCheckTimer) {
       clearInterval(updateCheckTimer);
@@ -964,6 +1234,6 @@ if (!hasSingleInstanceLock) {
     }
   });
 
-  process.on("SIGINT", cancelAllActiveJobs);
-  process.on("SIGTERM", cancelAllActiveJobs);
+  process.on("SIGINT", () => app.quit());
+  process.on("SIGTERM", () => app.quit());
 }

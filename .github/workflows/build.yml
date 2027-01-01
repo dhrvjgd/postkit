@@ -53,11 +53,31 @@ jobs:
           $pkg.version = $env:POSTKIT_APP_VERSION
           $pkg | ConvertTo-Json -Depth 10 | Set-Content $pkgPath -Encoding utf8
 
+      - name: Cache FFmpeg toolchain
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}\postkit-ffmpeg
+          key: ffmpeg-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('packages/media/src/toolchain.ts') }}
+
+      - name: Install FFmpeg toolchain
+        shell: pwsh
+        env:
+          POSTKIT_BIN_DIR: ${{ runner.temp }}\postkit-ffmpeg
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          bun run ffmpeg:install
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Add-Content -Path $env:GITHUB_PATH -Value $env:POSTKIT_BIN_DIR
+
+      - name: Run tests
+        shell: pwsh
+        run: bun run test
+
       - name: Cache FuseAlign CLI
         uses: actions/cache@v6
         with:
           path: apps/desktop/resources/fusealign/win-x64
-          key: fusealign-win-x64-${{ hashFiles('scripts/build-fusealign.ts') }}
+          key: fusealign-win-x64-${{ hashFiles('scripts/build-fusealign.ts', 'packages/media/src/align.ts', 'packages/media/src/fusealign-source.ts') }}
 
       - name: Build FuseAlign CLI
         shell: pwsh

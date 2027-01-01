@@ -1,26 +1,23 @@
-import {
-  chmod,
-  cp,
-  mkdir,
-  mkdtemp,
-  open,
-  readdir,
-  readFile,
-  rename,
-  rm,
-  stat,
-  symlink,
-  writeFile,
-} from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { chmod, cp, mkdir, mkdtemp, readdir, rename, rm, stat, symlink } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
-import { basename, dirname, extname, join } from "node:path";
+import { basename, dirname, extname, join, resolve } from "node:path";
 
 import { Effect } from "effect";
 
+import {
+  createDownloadAbortError,
+  downloadToFile,
+  extractRuntimeArchive,
+  isDownloadAbortError,
+} from "./download.js";
 import { ConversionError, type ToolchainError } from "./errors.js";
+import { publishOutput } from "./output.js";
 import { probeMedia } from "./probe.js";
 import { readStreamToString, runProcess, spawnProcess, which } from "./process.js";
+import { DOWNLOAD_CANCELLED_MESSAGE } from "./rpc.js";
 import { ToolchainService } from "./toolchain.js";
+import { detectHostVulkanGpu, detectMetalBackend } from "./transcribe.js";
 import type {
   AudioOutputFormat,
   BatchSeparateOptions,
@@ -92,7 +89,6 @@ export interface SeparationModelSpec {
   readonly fileName: string;
   readonly sizeBytes: number;
   readonly url: string;
-  readonly primaryStem: "vocals" | "instrumental";
   readonly ggufStemOrder: readonly SeparationStemId[];
 }
 
@@ -112,7 +108,6 @@ export const SEPARATION_MODELS: readonly SeparationModelSpec[] = [
     fileName: "BSRoformer-anvuew-Q8_0.gguf",
     sizeBytes: 55663712,
     url: "https://huggingface.co/chenmozhijin/BSRoformer-GGUF/resolve/main/anvuew/BS-RoFormer/BSRoformer-anvuew-Q8_0.gguf",
-    primaryStem: "vocals",
     ggufStemOrder: ["vocals"],
   },
   {
@@ -130,7 +125,6 @@ export const SEPARATION_MODELS: readonly SeparationModelSpec[] = [
     fileName: "becruily_deux-Q8_0.gguf",
     sizeBytes: 237604448,
     url: "https://huggingface.co/chenmozhijin/BSRoformer-GGUF/resolve/main/becruily/mel-band-roformer-deux/becruily_deux-Q8_0.gguf",
-    primaryStem: "vocals",
     ggufStemOrder: ["vocals", "instrumental"],
   },
   {
@@ -148,7 +142,6 @@ export const SEPARATION_MODELS: readonly SeparationModelSpec[] = [
     fileName: "BS-RoFormer-SW-6stem-q8_0.gguf",
     sizeBytes: 188130912,
     url: "https://huggingface.co/FractalSurfer/BS-RoFormer-SW-6stem/resolve/main/gguf/BS-RoFormer-SW-6stem-q8_0.gguf",
-    primaryStem: "vocals",
     ggufStemOrder: ["bass", "drums", "other", "vocals", "guitar", "piano"],
   },
 ];
@@ -213,6 +206,7 @@ async function isRunnableBsRoformer(filePath: string): Promise<boolean> {
     if (!info.isFile()) return false;
     const result = await runProcess(filePath, ["--help"], {
       env: buildBsRoformerEnv(filePath),
+      timeoutMs: 3000,
     });
     return result.exitCode === 0;
   } catch {
@@ -301,16 +295,14 @@ async function detectBsRoformerBackends(binaryPath: string | null): Promise<{
     files = [];
   }
   const lower = new Set(files.map((f) => f.toLowerCase()));
-  return {
-    hasCuda:
-      lower.has("ggml-cuda.dll") ||
-      [...lower].some((f) => f.startsWith("libggml-cuda.") || f.startsWith("cublas64_")),
-    hasVulkan:
-      lower.has("ggml-vulkan.dll") || [...lower].some((f) => f.startsWith("libggml-vulkan.")),
-    hasMetal:
-      (process.platform === "darwin" && process.arch === "arm64") ||
-      [...lower].some((f) => f.startsWith("libggml-metal.")),
-  };
+  const hasCuda =
+    lower.has("ggml-cuda.dll") ||
+    [...lower].some((f) => f.startsWith("libggml-cuda.") || f.startsWith("cublas64_"));
+  const hasVulkanLib =
+    lower.has("ggml-vulkan.dll") || [...lower].some((f) => f.startsWith("libggml-vulkan."));
+  const hasVulkan = hasVulkanLib && (await detectHostVulkanGpu());
+  const hasMetal = await detectMetalBackend(binaryPath, lower);
+  return { hasCuda, hasVulkan, hasMetal };
 }
 
 function formatProviderShortLabel(provider: string): string {
@@ -434,43 +426,6 @@ export function subtractStereoTracks(
   return { L, R };
 }
 
-async function extractBsRoformerArchive(archivePath: string, destDir: string): Promise<void> {
-  if (process.platform === "win32" && archivePath.endsWith(".zip")) {
-    const systemTar = join(process.env["SystemRoot"] || "C:\\Windows", "System32", "tar.exe");
-    const tarResult = await runProcess(systemTar, ["-xf", archivePath, "-C", destDir]).catch(
-      () => ({ exitCode: 1, stdout: "", stderr: "" }),
-    );
-    if (tarResult.exitCode === 0) return;
-
-    const psScript = [
-      "$ErrorActionPreference = 'Stop'",
-      "Add-Type -AssemblyName System.IO.Compression.FileSystem",
-      `[System.IO.Compression.ZipFile]::ExtractToDirectory('${archivePath.replace(/'/g, "''")}', '${destDir.replace(/'/g, "''")}')`,
-    ].join("; ");
-    const encoded = Buffer.from(psScript, "utf16le").toString("base64");
-    const psResult = await runProcess("powershell", [
-      "-NoProfile",
-      "-NonInteractive",
-      "-EncodedCommand",
-      encoded,
-    ]);
-    if (psResult.exitCode !== 0) {
-      throw new Error(psResult.stderr.trim() || `Failed extracting ${basename(archivePath)}`);
-    }
-    return;
-  }
-
-  const result = await runProcess(
-    "tar",
-    archivePath.endsWith(".tar.xz")
-      ? ["-xJf", archivePath, "-C", destDir]
-      : ["-xzf", archivePath, "-C", destDir],
-  );
-  if (result.exitCode !== 0) {
-    throw new Error(result.stderr.trim() || `Failed extracting ${basename(archivePath)}`);
-  }
-}
-
 async function listSeparationModels(): Promise<SeparationModelInfo[]> {
   const modelsDir = resolveSeparationModelsDir();
   return Promise.all(
@@ -526,8 +481,10 @@ export const getVocalSeparatorStatus = (): Effect.Effect<VocalSeparatorStatus> =
  */
 export const ensureBsRoformerBinary = (
   onProgress?: (progress: InstallProgress) => void,
+  signal?: AbortSignal,
 ): Effect.Effect<VocalSeparatorStatus, ConversionError> =>
   Effect.gen(function* () {
+    if (signal?.aborted) return yield* new ConversionError({ message: DOWNLOAD_CANCELLED_MESSAGE });
     const existing = yield* Effect.promise(() => resolveBsRoformerBinary());
     if (existing) {
       return yield* getVocalSeparatorStatus();
@@ -543,62 +500,25 @@ export const ensureBsRoformerBinary = (
 
     yield* Effect.tryPromise({
       try: async () => {
+        if (signal?.aborted) throw createDownloadAbortError();
         const tempDir = await mkdtemp(join(tmpdir(), "postkit-bsroformer-"));
         const archivePath = join(tempDir, spec.archiveName);
         const extractDir = join(tempDir, "extracted");
         const runtimeDir = resolveBsRoformerRuntimeDir();
         try {
           await mkdir(extractDir, { recursive: true });
-          const response = await fetch(spec.url, {
-            headers: { "User-Agent": "postkit-bsroformer-installer" },
-            redirect: "follow",
-          });
-          if (!response.ok || !response.body) {
-            throw new Error(`Download failed (${response.status} ${response.statusText})`);
-          }
-          const totalBytes = Number(response.headers.get("content-length")) || spec.expectedSize;
-          const handle = await open(archivePath, "w");
-          const reader = response.body.getReader();
-          let received = 0;
-          let lastPercent = -1;
-          try {
-            while (true) {
-              const { done, value } = await reader.read();
-              if (done) break;
-              if (!value) continue;
-              let offset = 0;
-              while (offset < value.byteLength) {
-                const { bytesWritten } = await handle.write(
-                  value,
-                  offset,
-                  value.byteLength - offset,
-                );
-                offset += bytesWritten;
-              }
-              received += value.byteLength;
-              const percent = Math.min(99, Math.round((received / totalBytes) * 100));
-              if (percent !== lastPercent) {
-                lastPercent = percent;
-                onProgress?.({
-                  stage: "downloading",
-                  message: `Downloading BSRoformer.cpp (${percent}%)`,
-                  percent,
-                });
-              }
-            }
-            await handle.close();
-          } catch (err) {
-            await handle.close().catch(() => {});
-            throw err;
-          }
-          if (spec.expectedSize > 0 && received !== spec.expectedSize) {
-            throw new Error(
-              `Size mismatch for ${spec.archiveName}: expected ${spec.expectedSize} bytes, got ${received}`,
-            );
-          }
-
+          await downloadToFile(
+            spec.url,
+            archivePath,
+            "BSRoformer.cpp",
+            spec.expectedSize,
+            onProgress,
+            signal,
+          );
+          if (signal?.aborted) throw createDownloadAbortError();
           onProgress?.({ stage: "extracting", message: "Extracting BSRoformer.cpp runtime..." });
-          await extractBsRoformerArchive(archivePath, extractDir);
+          await extractRuntimeArchive(archivePath, extractDir, signal);
+          if (signal?.aborted) throw createDownloadAbortError();
 
           const found = await findFileRecursive(extractDir, bsRoformerBinaryName());
           if (!found) {
@@ -607,7 +527,7 @@ export const ensureBsRoformerBinary = (
           const sourceDir = dirname(found);
           const runtimeParent = dirname(runtimeDir);
           await mkdir(runtimeParent, { recursive: true });
-          const stagingDir = join(runtimeParent, `.bsroformer.staging-${Date.now()}`);
+          const stagingDir = join(runtimeParent, `.bsroformer.staging-${randomUUID()}`);
           try {
             await cp(sourceDir, stagingDir, { recursive: true, verbatimSymlinks: true });
             await ensureLinuxSonameSymlinks(stagingDir);
@@ -617,6 +537,7 @@ export const ensureBsRoformerBinary = (
             if (!(await isRunnableBsRoformer(join(stagingDir, bsRoformerBinaryName())))) {
               throw new Error(`Extracted ${bsRoformerBinaryName()} failed verification`);
             }
+            if (signal?.aborted) throw createDownloadAbortError();
             await rm(runtimeDir, { recursive: true, force: true });
             await rename(stagingDir, runtimeDir);
           } catch (err) {
@@ -631,7 +552,12 @@ export const ensureBsRoformerBinary = (
       },
       catch: (cause) =>
         new ConversionError({
-          message: cause instanceof Error ? cause.message : "Failed setting up BSRoformer.cpp",
+          message:
+            signal?.aborted || isDownloadAbortError(cause)
+              ? DOWNLOAD_CANCELLED_MESSAGE
+              : cause instanceof Error
+                ? cause.message
+                : "Failed setting up BSRoformer.cpp",
           cause,
         }),
     });
@@ -645,11 +571,22 @@ export const ensureBsRoformerBinary = (
 export const downloadSeparationModel = (
   modelId: SeparationModelId,
   onProgress?: (progress: InstallProgress) => void,
+  signal?: AbortSignal,
 ): Effect.Effect<VocalSeparatorStatus, ConversionError> =>
   Effect.gen(function* () {
+    if (signal?.aborted) return yield* new ConversionError({ message: DOWNLOAD_CANCELLED_MESSAGE });
     const spec = SEPARATION_MODELS.find((m) => m.id === modelId);
     if (!spec) {
       return yield* new ConversionError({ message: `Unknown separation model: ${modelId}` });
+    }
+
+    const existingBin = yield* Effect.promise(() => resolveBsRoformerBinary());
+    if (!existingBin) {
+      yield* ensureBsRoformerBinary(onProgress, signal);
+    }
+
+    if (signal?.aborted) {
+      return yield* new ConversionError({ message: DOWNLOAD_CANCELLED_MESSAGE });
     }
 
     const destPath = join(resolveSeparationModelsDir(), spec.fileName);
@@ -662,56 +599,7 @@ export const downloadSeparationModel = (
 
     yield* Effect.tryPromise({
       try: async () => {
-        const response = await fetch(spec.url, {
-          headers: { "User-Agent": "postkit-uvr-installer" },
-          redirect: "follow",
-        });
-        if (!response.ok || !response.body) {
-          throw new Error(`Download failed (${response.status} ${response.statusText})`);
-        }
-        const totalBytes = Number(response.headers.get("content-length")) || spec.sizeBytes;
-        await mkdir(dirname(destPath), { recursive: true });
-        const tmpPath = `${destPath}.part-${Date.now()}`;
-        const handle = await open(tmpPath, "w");
-        const reader = response.body.getReader();
-
-        let received = 0;
-        let lastPercent = -1;
-        try {
-          while (true) {
-            const { done, value } = await reader.read();
-            if (done) break;
-            if (!value) continue;
-            let offset = 0;
-            while (offset < value.byteLength) {
-              const { bytesWritten } = await handle.write(value, offset, value.byteLength - offset);
-              offset += bytesWritten;
-            }
-            received += value.byteLength;
-            const percent = Math.min(99, Math.round((received / totalBytes) * 100));
-            if (percent !== lastPercent) {
-              lastPercent = percent;
-              onProgress?.({
-                stage: "downloading",
-                message: `Downloading ${spec.label} (${percent}%)`,
-                percent,
-              });
-            }
-          }
-          await handle.close();
-        } catch (err) {
-          await handle.close().catch(() => {});
-          await rm(tmpPath, { force: true }).catch(() => {});
-          throw err;
-        }
-
-        if (spec.sizeBytes > 0 && received !== spec.sizeBytes) {
-          await rm(tmpPath, { force: true }).catch(() => {});
-          throw new Error(
-            `Size mismatch for ${spec.fileName}: expected ${spec.sizeBytes} bytes, got ${received}`,
-          );
-        }
-        await rename(tmpPath, destPath);
+        await downloadToFile(spec.url, destPath, spec.label, spec.sizeBytes, onProgress, signal);
         if (spec.id === "bs-roformer-sw-6stem") {
           await rm(join(resolveSeparationModelsDir(), "bs_roformer_sw_6stem_fp16.onnx"), {
             force: true,
@@ -722,7 +610,11 @@ export const downloadSeparationModel = (
       catch: (cause) =>
         new ConversionError({
           message:
-            cause instanceof Error ? cause.message : `Failed downloading model ${spec.label}`,
+            signal?.aborted || isDownloadAbortError(cause)
+              ? DOWNLOAD_CANCELLED_MESSAGE
+              : cause instanceof Error
+                ? cause.message
+                : `Failed downloading model ${spec.label}`,
           cause,
         }),
     });
@@ -807,6 +699,9 @@ export function parseWavFloat32Stereo(buffer: Buffer): {
     const chunkSize = buffer.readUInt32LE(offset + 4);
     const body = offset + 8;
     if (chunkId === "fmt ") {
+      if (chunkSize < 16 || body + 16 > buffer.length) {
+        throw new Error("Truncated WAV fmt chunk");
+      }
       audioFormat = buffer.readUInt16LE(body);
       channels = buffer.readUInt16LE(body + 2);
       sampleRate = buffer.readUInt32LE(body + 4);
@@ -936,13 +831,18 @@ export function buildEncodeAudioArgs(
   inputWavPath: string,
   outputPath: string,
   format: AudioOutputFormat,
+  wavBitDepth: 16 | 24 | 32 = 16,
 ): string[] {
   const codecArgs =
     format === "flac"
       ? ["-c:a", "flac"]
       : format === "mp3"
         ? ["-c:a", "libmp3lame", "-q:a", "0"]
-        : ["-c:a", "pcm_s16le"];
+        : wavBitDepth === 32
+          ? ["-c:a", "pcm_f32le", "-rf64", "auto"]
+          : wavBitDepth === 24
+            ? ["-c:a", "pcm_s24le", "-rf64", "auto"]
+            : ["-c:a", "pcm_s16le"];
   return ["-y", "-hide_banner", "-nostdin", "-i", inputWavPath, ...codecArgs, outputPath];
 }
 
@@ -1086,6 +986,41 @@ export const separateMedia = (
         });
       }
 
+      const baseName = basename(options.inputPath, extname(options.inputPath));
+      const requestedStems = resolveRequestedStems(spec, options);
+      const needsVideoRemux =
+        media.mediaKind === "video" &&
+        Boolean(options.remuxVideoDualTrack || options.remuxVideoInstrumental);
+      const needsDerivedInstrumental =
+        spec.modelOutputStems === 1 &&
+        spec.stems.includes("instrumental") &&
+        (requestedStems.includes("instrumental") || needsVideoRemux);
+
+      const normalizePath = (p: string) =>
+        process.platform === "win32" || process.platform === "darwin"
+          ? resolve(p).toLowerCase()
+          : resolve(p);
+      const normInput = normalizePath(options.inputPath);
+      const remuxExt = extname(options.inputPath).toLowerCase() === ".mov" ? ".mov" : ".mkv";
+      const remuxSuffix = options.remuxVideoDualTrack ? "_stems" : "_instrumental";
+      const plannedRemuxPath = needsVideoRemux
+        ? join(options.outputDir, `${baseName}${remuxSuffix}${remuxExt}`)
+        : null;
+
+      for (const stem of requestedStems) {
+        const stemOutPath = join(options.outputDir, `${baseName}_${stem}.${options.outputFormat}`);
+        if (normalizePath(stemOutPath) === normInput) {
+          return yield* new ConversionError({
+            message: "Output path cannot be the same as the input file.",
+          });
+        }
+      }
+      if (plannedRemuxPath && normalizePath(plannedRemuxPath) === normInput) {
+        return yield* new ConversionError({
+          message: "Output path cannot be the same as the input file.",
+        });
+      }
+
       const toolchain = yield* ToolchainService;
       const { ffmpegPath } = yield* toolchain.ensure();
 
@@ -1125,8 +1060,9 @@ export const separateMedia = (
             ? "vulkan"
             : null;
 
-      let provider = "cpu";
-      let forceCpu = false;
+      let provider: string;
+      let forceCpu: boolean;
+      let deviceWarning: string | undefined;
       if (requestedDevice === "cpu") {
         provider = "cpu";
         forceCpu = true;
@@ -1143,12 +1079,6 @@ export const separateMedia = (
         forceCpu = false;
       }
 
-      onProgress?.({
-        stage: "loading-model",
-        percent: 10,
-        message: `Loading ${spec.label} (${formatProviderShortLabel(provider)})...`,
-      });
-
       const cliOutPath = join(tempDir, "bsr_out.wav");
       const bsrArgs = buildBsRoformerArgs({
         modelPath,
@@ -1156,138 +1086,175 @@ export const separateMedia = (
         outputWavPath: cliOutPath,
       });
 
-      const bsrProc = yield* Effect.acquireRelease(
-        Effect.try({
-          try: () =>
-            spawnProcess(bsrBinary, bsrArgs, {
-              stdout: "pipe",
-              stderr: "pipe",
-              env: buildBsRoformerEnv(bsrBinary, forceCpu),
-            }),
-          catch: (cause) =>
-            new ConversionError({ message: "Failed starting bs_roformer-cli", cause }),
-        }),
-        (child) =>
-          Effect.promise(async () => {
-            if (child.exitCode() === null) {
-              if (process.platform === "win32") child.kill();
-              else child.kill("SIGKILL");
-              await child.exited.catch(() => {});
-            }
+      const runBsRoformerAttempt = (attemptForceCpu: boolean, providerLabel: string) =>
+        Effect.scoped(
+          Effect.gen(function* () {
+            onProgress?.({
+              stage: "loading-model",
+              percent: 10,
+              message: `Loading ${spec.label} (${formatProviderShortLabel(providerLabel)})...`,
+            });
+
+            const bsrProc = yield* Effect.acquireRelease(
+              Effect.try({
+                try: () =>
+                  spawnProcess(bsrBinary, bsrArgs, {
+                    stdout: "pipe",
+                    stderr: "pipe",
+                    env: buildBsRoformerEnv(bsrBinary, attemptForceCpu),
+                  }),
+                catch: (cause) =>
+                  new ConversionError({ message: "Failed starting bs_roformer-cli", cause }),
+              }),
+              (child) =>
+                Effect.promise(async () => {
+                  if (child.exitCode() === null) {
+                    if (process.platform === "win32") child.kill();
+                    else child.kill("SIGKILL");
+                    await child.exited.catch(() => {});
+                  }
+                }),
+            );
+
+            let wasInterrupted = false;
+            const logLines: string[] = [];
+            const handleBsrLine = (line: string) => {
+              const trimmed = line.trim();
+              if (trimmed) {
+                logLines.push(trimmed);
+                if (logLines.length > 40) logLines.shift();
+              }
+              const pct = parseBsRoformerProgress(line);
+              if (pct !== null) {
+                const mapped = Math.round((15 + (pct / 100) * 72) * 10) / 10;
+                onProgress?.({
+                  stage: "separating",
+                  percent: mapped,
+                  message: `Separating (${pct}%, ${formatProviderShortLabel(providerLabel)})...`,
+                });
+              }
+            };
+
+            const watchBsrStdout = async (stream: NodeJS.ReadableStream | null) => {
+              if (!stream) return;
+              const decoder = new TextDecoder();
+              let buffer = "";
+              for await (const chunk of stream as AsyncIterable<Buffer>) {
+                buffer += decoder.decode(chunk, { stream: true });
+                const parts = buffer.split(/[\r\n]+/);
+                buffer = parts.pop() ?? "";
+                for (const line of parts) {
+                  handleBsrLine(line);
+                }
+              }
+              buffer += decoder.decode();
+              if (buffer.trim()) {
+                handleBsrLine(buffer);
+              }
+            };
+
+            const [, stderrText, exitCode] = yield* Effect.tryPromise({
+              try: (signal) => {
+                const onAbort = () => {
+                  wasInterrupted = true;
+                  if (bsrProc.exitCode() === null) {
+                    if (process.platform === "win32") bsrProc.kill();
+                    else bsrProc.kill("SIGKILL");
+                  }
+                };
+                if (signal.aborted) onAbort();
+                else signal.addEventListener("abort", onAbort, { once: true });
+
+                return Promise.all([
+                  watchBsrStdout(bsrProc.stdout),
+                  readStreamToString(bsrProc.stderr),
+                  bsrProc.exited,
+                ]).finally(() => {
+                  signal.removeEventListener("abort", onAbort);
+                });
+              },
+              catch: (cause) =>
+                new ConversionError({ message: "Error running bs_roformer-cli", cause }),
+            });
+
+            return { wasInterrupted, stderrText, logLines, exitCode: exitCode ?? 1 };
           }),
-      );
+        );
 
-      let wasInterrupted = false;
-      const logLines: string[] = [];
-      const watchBsrStdout = async (stream: NodeJS.ReadableStream | null) => {
-        if (!stream) return;
-        const decoder = new TextDecoder();
-        let buffer = "";
-        for await (const chunk of stream as AsyncIterable<Buffer>) {
-          buffer += decoder.decode(chunk, { stream: true });
-          const parts = buffer.split(/[\r\n]+/);
-          buffer = parts.pop() ?? "";
-          for (const line of parts) {
-            const trimmed = line.trim();
-            if (trimmed) logLines.push(trimmed);
-            const pct = parseBsRoformerProgress(line);
-            if (pct !== null) {
-              const mapped = Math.round((15 + (pct / 100) * 72) * 10) / 10;
-              onProgress?.({
-                stage: "separating",
-                percent: mapped,
-                message: `Separating (${pct}%, ${formatProviderShortLabel(provider)})...`,
-              });
-            }
-          }
-        }
-      };
-
-      const [, stderrText, exitCode] = yield* Effect.tryPromise({
-        try: (signal) => {
-          const onAbort = () => {
-            wasInterrupted = true;
-            if (bsrProc.exitCode() === null) {
-              if (process.platform === "win32") bsrProc.kill();
-              else bsrProc.kill("SIGKILL");
-            }
-          };
-          if (signal.aborted) onAbort();
-          else signal.addEventListener("abort", onAbort, { once: true });
-
-          return Promise.all([
-            watchBsrStdout(bsrProc.stdout),
-            readStreamToString(bsrProc.stderr),
-            bsrProc.exited,
-          ]).finally(() => {
-            signal.removeEventListener("abort", onAbort);
-          });
-        },
-        catch: (cause) => new ConversionError({ message: "Error running bs_roformer-cli", cause }),
-      });
-
-      if (wasInterrupted) {
+      let attempt = yield* runBsRoformerAttempt(forceCpu, provider);
+      if (attempt.wasInterrupted) {
         return yield* Effect.interrupt;
       }
-      if ((exitCode ?? 1) !== 0) {
-        const tail = [...stderrText.trim().split(/\r?\n/).filter(Boolean), ...logLines]
+
+      if (attempt.exitCode !== 0 && requestedDevice === "auto" && !forceCpu) {
+        provider = "cpu";
+        deviceWarning = "GPU acceleration failed; fell back to CPU.";
+        attempt = yield* runBsRoformerAttempt(true, provider);
+        if (attempt.wasInterrupted) {
+          return yield* Effect.interrupt;
+        }
+      }
+
+      if (attempt.exitCode !== 0) {
+        const tail = [
+          ...attempt.stderrText.trim().split(/\r?\n/).filter(Boolean),
+          ...attempt.logLines,
+        ]
           .slice(-6)
           .join("\n");
         return yield* new ConversionError({
-          message: tail || `bs_roformer-cli exited with code ${exitCode ?? 1}`,
+          message: tail || `bs_roformer-cli exited with code ${attempt.exitCode}`,
         });
       }
 
-      const outStems = new Map<SeparationStemId, { L: Float32Array; R: Float32Array }>();
-      let totalSamples = 0;
-
-      for (let i = 0; i < spec.ggufStemOrder.length; i++) {
-        const stemId = spec.ggufStemOrder[i]!;
-        const stemWavPath = resolveBsRoformerStemPath(cliOutPath, i, spec.modelOutputStems);
-        const wavBuf = yield* Effect.tryPromise({
-          try: () => readFile(stemWavPath),
-          catch: (cause) =>
-            new ConversionError({
-              message: `Failed reading separated ${stemId} stem from BSRoformer.cpp`,
-              cause,
-            }),
-        });
-        const parsedStem = parseWavFloat32Stereo(wavBuf);
-        totalSamples = Math.max(totalSamples, parsedStem.left.length);
-        outStems.set(stemId, { L: parsedStem.left, R: parsedStem.right });
-      }
-
-      const baseName = basename(options.inputPath, extname(options.inputPath));
-      const requestedStems = resolveRequestedStems(spec, options);
-      const needsVideoRemux =
-        media.mediaKind === "video" &&
-        Boolean(options.remuxVideoDualTrack || options.remuxVideoInstrumental);
-      const needsDerivedInstrumental =
-        spec.modelOutputStems === 1 &&
-        spec.stems.includes("instrumental") &&
-        (requestedStems.includes("instrumental") || needsVideoRemux);
-
-      if (needsDerivedInstrumental) {
-        const vocalsAudio = outStems.get("vocals");
-        if (vocalsAudio) {
-          const mixBuf = yield* Effect.tryPromise({
-            try: () => readFile(mixWavPath),
-            catch: (cause) =>
-              new ConversionError({ message: "Failed reading mix WAV for instrumental", cause }),
-          });
-          const mixAudio = parseWavFloat32Stereo(mixBuf);
-          const inst = subtractStereoTracks(
-            mixAudio.left,
-            mixAudio.right,
-            vocalsAudio.L,
-            vocalsAudio.R,
-          );
-          totalSamples = inst.L.length;
-          outStems.set("instrumental", inst);
-        }
+      // Keep the native WAVs on disk. Reading every track into JS and deinterleaving
+      // them can consume several times the size of a long recording.
+      const rawStems = new Map<SeparationStemId, string>();
+      for (const [index, stem] of spec.ggufStemOrder.entries()) {
+        rawStems.set(stem, resolveBsRoformerStemPath(cliOutPath, index, spec.modelOutputStems));
       }
 
       onProgress?.({ stage: "encoding", percent: 90, message: "Encoding stems..." });
+
+      if (needsDerivedInstrumental || (needsVideoRemux && !rawStems.has("instrumental"))) {
+        // Anvuew emits vocals alone. For the six-track model, combine every backing
+        // track at unity gain, including stems the user didn't request separately.
+        const sources = needsDerivedInstrumental
+          ? [mixWavPath, rawStems.get("vocals")!]
+          : spec.ggufStemOrder
+              .filter((stem) => stem !== "vocals")
+              .map((stem) => rawStems.get(stem)!);
+        const filter = needsDerivedInstrumental
+          ? "[1:a]volume=-1[neg];[0:a][neg]amix=inputs=2:duration=shortest:normalize=0"
+          : `amix=inputs=${sources.length}:duration=longest:normalize=0`;
+        const backing = join(tempDir, "instrumental_mix.wav");
+        yield* Effect.tryPromise({
+          try: (signal) =>
+            runFfmpegSimple(
+              ffmpegPath,
+              [
+                "-y",
+                "-hide_banner",
+                "-nostdin",
+                ...sources.flatMap((path) => ["-i", path]),
+                "-filter_complex",
+                filter,
+                "-c:a",
+                "pcm_f32le",
+                "-rf64",
+                "auto",
+                backing,
+              ],
+              signal,
+            ),
+          catch: (cause) =>
+            new ConversionError({
+              message: cause instanceof Error ? cause.message : "Failed mixing the instrumental.",
+              cause,
+            }),
+        });
+        rawStems.set("instrumental", backing);
+      }
 
       yield* Effect.tryPromise({
         try: () => mkdir(options.outputDir, { recursive: true }),
@@ -1298,97 +1265,75 @@ export const separateMedia = (
           }),
       });
 
+      const writeAtomicWithFfmpeg = (
+        tempPath: string,
+        finalPath: string,
+        args: string[],
+        failureMessage: string,
+      ) =>
+        Effect.scoped(
+          Effect.gen(function* () {
+            yield* Effect.addFinalizer(() =>
+              Effect.promise(() => rm(tempPath, { force: true }).catch(() => {})),
+            );
+            return yield* Effect.tryPromise({
+              try: async (signal) => {
+                await runFfmpegSimple(ffmpegPath, args, signal);
+                return publishOutput(tempPath, finalPath, signal);
+              },
+              catch: (cause) =>
+                new ConversionError({
+                  message: cause instanceof Error ? cause.message : failureMessage,
+                  cause,
+                }),
+            });
+          }),
+        );
+
       const stemPaths: Partial<Record<SeparationStemId, string>> = {};
 
       for (const stem of requestedStems) {
-        const audio = outStems.get(stem);
-        if (!audio) continue;
-        const tempStemWav = join(tempDir, `${stem}.wav`);
-        yield* Effect.tryPromise({
-          try: () => writeFile(tempStemWav, encodeWavFloat32Stereo(audio.L, audio.R, SAMPLE_RATE)),
-          catch: (cause) => new ConversionError({ message: `Failed writing ${stem} WAV`, cause }),
-        });
-
+        const inputWav = rawStems.get(stem);
+        if (!inputWav) return yield* new ConversionError({ message: `Missing ${stem} stem.` });
         const outPath = join(options.outputDir, `${baseName}_${stem}.${options.outputFormat}`);
-        yield* Effect.tryPromise({
-          try: (signal) =>
-            runFfmpegSimple(
-              ffmpegPath,
-              buildEncodeAudioArgs(tempStemWav, outPath, options.outputFormat),
-              signal,
-            ),
-          catch: (cause) =>
-            new ConversionError({
-              message: cause instanceof Error ? cause.message : `Failed encoding ${stem} stem`,
-              cause,
-            }),
-        });
-        stemPaths[stem] = outPath;
+        const tempOutPath = join(
+          options.outputDir,
+          `.${baseName}_${stem}.${randomUUID()}.${options.outputFormat}`,
+        );
+        stemPaths[stem] = yield* writeAtomicWithFfmpeg(
+          tempOutPath,
+          outPath,
+          buildEncodeAudioArgs(inputWav, tempOutPath, options.outputFormat, options.wavBitDepth),
+          `Failed encoding ${stem} stem`,
+        );
       }
 
       const vocalsPath = stemPaths.vocals ?? null;
       const instrumentalPath = stemPaths.instrumental ?? null;
       let remuxedVideoPath: string | null = null;
 
-      if (needsVideoRemux) {
+      if (needsVideoRemux && plannedRemuxPath) {
         onProgress?.({ stage: "remuxing", percent: 96, message: "Remuxing video tracks..." });
-        const tempVocalsWav = join(tempDir, "vocals.wav");
-        const tempInstWav = join(tempDir, "instrumental_mix.wav");
-        const vocalsAudio = outStems.get("vocals");
+        const instrumental = rawStems.get("instrumental")!;
+        const tempRemuxPath = join(
+          options.outputDir,
+          `.${baseName}${remuxSuffix}.${randomUUID()}${remuxExt}`,
+        );
+        const remuxArgs = options.remuxVideoDualTrack
+          ? buildRemuxDualTrackArgs(
+              options.inputPath,
+              rawStems.get("vocals")!,
+              instrumental,
+              tempRemuxPath,
+            )
+          : buildRemuxInstrumentalArgs(options.inputPath, instrumental, tempRemuxPath);
 
-        if (options.remuxVideoDualTrack && vocalsAudio) {
-          yield* Effect.tryPromise({
-            try: () =>
-              writeFile(
-                tempVocalsWav,
-                encodeWavFloat32Stereo(vocalsAudio.L, vocalsAudio.R, SAMPLE_RATE),
-              ),
-            catch: (cause) => new ConversionError({ message: "Failed writing vocals WAV", cause }),
-          });
-        }
-
-        // For 6-stem models, sum non-vocal stems into an instrumental mix for video remux.
-        let instAudio = outStems.get("instrumental");
-        if (!instAudio) {
-          const sumL = new Float32Array(totalSamples);
-          const sumR = new Float32Array(totalSamples);
-          for (const [stem, buf] of outStems.entries()) {
-            if (stem === "vocals") continue;
-            for (let i = 0; i < totalSamples; i++) {
-              sumL[i] = sumL[i]! + buf.L[i]!;
-              sumR[i] = sumR[i]! + buf.R[i]!;
-            }
-          }
-          instAudio = { L: sumL, R: sumR };
-        }
-        yield* Effect.tryPromise({
-          try: () =>
-            writeFile(tempInstWav, encodeWavFloat32Stereo(instAudio!.L, instAudio!.R, SAMPLE_RATE)),
-          catch: (cause) =>
-            new ConversionError({ message: "Failed writing instrumental WAV", cause }),
-        });
-
-        const ext = extname(options.inputPath).toLowerCase() === ".mov" ? ".mov" : ".mkv";
-        const suffix = options.remuxVideoDualTrack ? "_stems" : "_instrumental";
-        remuxedVideoPath = join(options.outputDir, `${baseName}${suffix}${ext}`);
-        const remuxArgs =
-          options.remuxVideoDualTrack && vocalsAudio
-            ? buildRemuxDualTrackArgs(
-                options.inputPath,
-                tempVocalsWav,
-                tempInstWav,
-                remuxedVideoPath,
-              )
-            : buildRemuxInstrumentalArgs(options.inputPath, tempInstWav, remuxedVideoPath);
-
-        yield* Effect.tryPromise({
-          try: (signal) => runFfmpegSimple(ffmpegPath, remuxArgs, signal),
-          catch: (cause) =>
-            new ConversionError({
-              message: cause instanceof Error ? cause.message : "Failed remuxing video",
-              cause,
-            }),
-        });
+        remuxedVideoPath = yield* writeAtomicWithFfmpeg(
+          tempRemuxPath,
+          plannedRemuxPath,
+          remuxArgs,
+          "Failed remuxing video",
+        );
       }
 
       return {
@@ -1400,6 +1345,7 @@ export const separateMedia = (
         durationMs: Date.now() - startedAt,
         modelId: options.modelId,
         executionProvider: provider,
+        ...(deviceWarning ? { deviceWarning } : {}),
       };
     }),
   );

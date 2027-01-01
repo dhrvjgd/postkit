@@ -181,6 +181,8 @@ jobs:
           tag_name: whisper-${{ steps.meta.outputs.tag }}-vulkan
           name: "whisper.cpp Vulkan Binaries (${{ steps.meta.outputs.tag }})"
           body: "Prebuilt ggml-org/whisper.cpp binaries compiled with `-DGGML_VULKAN=ON -DGGML_BACKEND_DL=ON -DGGML_NATIVE=OFF` for Windows x64 and Linux x64."
+          # The desktop updater reads releases/latest/download/latest.yml.
+          make_latest: "false"
           files: |
             artifacts/whisper-vulkan-linux-x64.tar.gz
             artifacts/whisper-vulkan-win-x64.zip

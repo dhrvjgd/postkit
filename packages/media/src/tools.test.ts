@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { Effect } from "effect";
 
 import {
+  alignWordsWithFuseAlign,
   buildBsRoformerArgs,
   buildEncodeAudioArgs,
   buildExtractAudioForTranscribeArgs,
@@ -24,8 +25,10 @@ import {
   formatVtt,
   formatVttTimestamp,
   groupWordsIntoShortSegments,
+  HINGLISH_NASAL_SPELLING_MAP,
   isTranscriptFilePath,
   makeTimingsGapless,
+  normalizeHinglishNasalSpellings,
   parseBsRoformerProgress,
   parseFuseAlignOutput,
   parseTranscriptFileContent,
@@ -36,7 +39,6 @@ import {
   probeMedia,
   probeMediaSettled,
   resolveBsRoformerStemPath,
-  resolveDtwPreset,
   resolveRequestedStems,
   SEPARATION_MODELS,
   stitchFuseAlignChunkResults,
@@ -44,6 +46,7 @@ import {
   ToolchainLive,
   WHISPER_MODELS,
 } from "./index.js";
+import { testCli } from "./test-cli.js";
 
 let workDir = "";
 let audioFixture = "";
@@ -179,7 +182,6 @@ describe("transcribe helpers", () => {
     expect(hinglishModel?.languages).toBe("hinglish");
     expect(hinglishModel?.forcedLanguage).toBe("en");
     expect(hinglishModel?.supportsTranslation).toBe(false);
-    expect(resolveDtwPreset("hindi2hinglish-apex-q8_0")).toBe("large.v3.turbo");
     expect(WHISPER_MODELS.map((m) => m.id)).toEqual([
       "large-v3-turbo-q5_0",
       "hindi2hinglish-apex-q8_0",
@@ -229,6 +231,28 @@ describe("transcribe helpers", () => {
     expect(vtt).toContain("00:00:00.000 --> 00:00:01.500");
 
     expect(formatTxt(parsed.segments)).toBe("Hello world. Testing audio only.\n");
+  });
+
+  test("clamps <40ms inter-word gaps without overlapping the next word", () => {
+    const parsed = parseWhisperJsonOutput(
+      JSON.stringify({
+        result: { language: "en" },
+        transcription: [
+          {
+            offsets: { from: 0, to: 1000 },
+            text: "a b c",
+            tokens: [
+              { text: " a", offsets: { from: 100, to: 400 }, t_dtw: 10 },
+              { text: " b", offsets: { from: 120, to: 400 }, t_dtw: -1 },
+              { text: " c", offsets: { from: 135, to: 300 }, t_dtw: 14 },
+            ],
+          },
+        ],
+      }),
+    );
+    expect(parsed.words).toHaveLength(3);
+    expect(parsed.words[0]!.endMs).toBeLessThanOrEqual(parsed.words[1]!.startMs);
+    expect(parsed.words[1]!.endMs).toBeLessThanOrEqual(parsed.words[2]!.startMs);
   });
 });
 
@@ -333,6 +357,22 @@ describe("stem separator helpers", () => {
     expect(inst.R[0]!).toBeCloseTo(0.2, 5);
     expect(inst.R[1]!).toBeCloseTo(-0.2, 5);
   });
+
+  test("rejects truncated WAV fmt chunks in both parsers", () => {
+    const truncated = Buffer.alloc(24);
+    truncated.write("RIFF", 0, "ascii");
+    truncated.writeUInt32LE(16, 4);
+    truncated.write("WAVE", 8, "ascii");
+    truncated.write("fmt ", 12, "ascii");
+    truncated.writeUInt32LE(16, 16);
+    expect(() => parseWavFloat32Stereo(truncated)).toThrow(/Truncated WAV fmt chunk/);
+    expect(() => parseWavPcm16Mono(truncated)).toThrow(/Truncated WAV fmt chunk/);
+  });
+
+  test("buildEncodeAudioArgs supports 24-bit WAV output when requested", () => {
+    expect(buildEncodeAudioArgs("/tmp/v.wav", "/out/v.wav", "wav")).toContain("pcm_s16le");
+    expect(buildEncodeAudioArgs("/tmp/v.wav", "/out/v.wav", "wav", 24)).toContain("pcm_s24le");
+  });
 });
 
 describe("FuseAlign v2 forced aligner helpers", () => {
@@ -398,7 +438,78 @@ describe("FuseAlign v2 forced aligner helpers", () => {
       { startMs: 800, endMs: 1000, text: "Next" },
       { startMs: 1900, endMs: 2200, text: "line" },
     ]);
+
+    expect(
+      groupWordsIntoShortSegments(
+        [
+          { word: "नमस्ते।", startMs: 0, endMs: 400 },
+          { word: "दोस्त", startMs: 420, endMs: 800 },
+        ],
+        40,
+        600,
+      ),
+    ).toEqual([
+      { startMs: 0, endMs: 400, text: "नमस्ते।" },
+      { startMs: 420, endMs: 800, text: "दोस्त" },
+    ]);
   });
+
+  test("alignWordsWithFuseAlign checks duration from WAV, rejects partial batch failures, and honors abort", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "postkit-align-test-"));
+    try {
+      const sr = 16000;
+      const wavPath = join(dir, "long.wav");
+      const samples = new Int16Array(sr * 30);
+      await Bun.write(wavPath, encodeWavPcm16Mono(samples, sr));
+
+      const scriptPath = await testCli(
+        join(dir, "fake-align"),
+        `
+        import { writeFileSync } from "node:fs";
+        if (!process.argv.includes("--batch")) process.exit(1);
+        writeFileSync(process.argv[process.argv.indexOf("-o") + 1], JSON.stringify({
+          clip_id: "chunk-0", words: [{word: "hi", start: 0, end: 0.5}],
+        }));
+        console.error("batch crashed");
+        process.exit(2);
+      `,
+      );
+
+      const words = [
+        { word: "hello", startMs: 0, endMs: 500 },
+        { word: "world", startMs: 15000, endMs: 15500 },
+        { word: "end", startMs: 29000, endMs: 29500 },
+      ];
+
+      // durationSeconds: 0 falls back to 30s WAV header -> triggers --batch path -> fails on exit 2 even with partial JSONL.
+      await expect(
+        alignWordsWithFuseAlign({
+          binaryPath: scriptPath,
+          modelPath: join(dir, "m.gguf"),
+          wavPath,
+          tempDir: dir,
+          words,
+          durationSeconds: 0,
+        }),
+      ).rejects.toThrow("batch crashed");
+
+      const controller = new AbortController();
+      controller.abort(new Error("Cancelled before reading audio"));
+      await expect(
+        alignWordsWithFuseAlign({
+          binaryPath: scriptPath,
+          modelPath: join(dir, "m.gguf"),
+          wavPath: join(dir, "never-opened.wav"),
+          tempDir: dir,
+          words,
+          durationSeconds: 30,
+          signal: controller.signal,
+        }),
+      ).rejects.toThrow("Cancelled before reading audio");
+    } finally {
+      await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    }
+  }, 30_000);
 
   test("makeTimingsGapless snaps each endMs to the next startMs", () => {
     expect(
@@ -415,6 +526,23 @@ describe("FuseAlign v2 forced aligner helpers", () => {
     expect(makeTimingsGapless([{ startMs: 0, endMs: 500, text: "Only" }])).toEqual([
       { startMs: 0, endMs: 500, text: "Only" },
     ]);
+  });
+
+  test("normalizeHinglishNasalSpellings maps all entries, preserves case, and respects word boundaries", () => {
+    for (const [from, to] of Object.entries(HINGLISH_NASAL_SPELLING_MAP)) {
+      expect(normalizeHinglishNasalSpellings(from)).toBe(to);
+      expect(normalizeHinglishNasalSpellings(from[0]!.toUpperCase() + from.slice(1))).toBe(
+        to[0]!.toUpperCase() + to.slice(1),
+      );
+      expect(normalizeHinglishNasalSpellings(from.toUpperCase())).toBe(to.toUpperCase());
+    }
+    expect(normalizeHinglishNasalSpellings("Hain, nahin! Chain mein?")).toBe(
+      "Hai, nahi! Chain me?",
+    );
+    expect(normalizeHinglishNasalSpellings("KYUNKI hoon, poochhein aur haarein.")).toBe(
+      "KYUKI hoon, puche aur hare.",
+    );
+    expect(normalizeHinglishNasalSpellings("mein2 foo_hain यह hain")).toBe("mein2 foo_hain यह hai");
   });
 
   test("long-form pre-chunking keeps every chunk <= 28s, snaps to silence, and stitches by core", () => {
@@ -523,7 +651,25 @@ describe("transcript file parser", () => {
 
     const vtt = parseTranscriptFileContent(
       "/a/clip.vtt",
-      "WEBVTT\n\n00:00:00.200 --> 00:00:00.800\nHaan bhai\n",
+      [
+        "WEBVTT - My Title",
+        "",
+        "STYLE",
+        "::cue { color: white; }",
+        "/* 00:00:00.000 --> 00:00:01.000 */",
+        "",
+        "REGION",
+        "id:r1",
+        "00:00:00.000 --> 00:00:01.000",
+        "",
+        "NOTE",
+        "ignored block 00:00:00.000 --> 00:00:01.000",
+        "still ignored",
+        "",
+        "00:00:00.200 --> 00:00:00.800",
+        "Haan bhai",
+        "",
+      ].join("\n"),
     );
     expect(vtt.format).toBe("vtt");
     expect(vtt.segments).toEqual([{ startMs: 200, endMs: 800, text: "Haan bhai" }]);

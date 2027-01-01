@@ -122,12 +122,12 @@ export function resolveManagedBinDir(): string {
   return join(homedir(), ".local", "bin");
 }
 
-async function isRunnableBinary(filePath: string): Promise<boolean> {
+async function isRunnableBinary(filePath: string, timeoutMs = 3000): Promise<boolean> {
   if (!filePath) return false;
   try {
     const info = await stat(filePath);
     if (!info.isFile()) return false;
-    return (await runProcessExitCode(filePath, ["-version"])) === 0;
+    return (await runProcessExitCode(filePath, ["-version"], { timeoutMs })) === 0;
   } catch {
     return false;
   }
@@ -431,10 +431,24 @@ async function fetchExpectedSha256(
   });
 }
 
-const libplaceboCache = new Map<string, boolean>();
-const hwEncodersCache = new Map<string, HardwareEncoderInfo[]>();
+const libplaceboCache = new Map<string, { key: string; value: boolean }>();
+const hwEncodersCache = new Map<string, { key: string; value: HardwareEncoderInfo[] }>();
 const gpuNameByVendorCache = new Map<string, string | null>();
 let inFlightStatus: { key: string; promise: Promise<ToolchainStatus> } | null = null;
+
+async function getProbeFingerprint(ffmpegPath: string): Promise<string | null> {
+  try {
+    const [binStat, renderNodes] = await Promise.all([stat(ffmpegPath), findVaapiRenderNodes()]);
+    return `${binStat.mtimeMs}:${binStat.size}:${renderNodes.join(",")}`;
+  } catch {
+    return null;
+  }
+}
+
+function clearProbeCachesForPath(ffmpegPath: string): void {
+  libplaceboCache.delete(ffmpegPath);
+  hwEncodersCache.delete(ffmpegPath);
+}
 
 interface DiskProbeCache {
   readonly ffmpegPath: string;
@@ -459,7 +473,10 @@ function resolveProbeCachePath(): string {
 }
 
 async function readDiskProbeCache(ffmpegPath: string): Promise<DiskProbeCache | null> {
-  if (process.env["POSTKIT_DISABLE_PROBE_CACHE"] === "1") return null;
+  if (process.env["POSTKIT_DISABLE_PROBE_CACHE"] === "1") {
+    clearProbeCachesForPath(ffmpegPath);
+    return null;
+  }
   try {
     const [raw, binStat, renderNodes] = await Promise.all([
       readFile(resolveProbeCachePath(), "utf8"),
@@ -473,12 +490,15 @@ async function readDiskProbeCache(ffmpegPath: string): Promise<DiskProbeCache | 
       parsed.ffmpegSize !== binStat.size ||
       JSON.stringify(parsed.renderNodes) !== JSON.stringify(renderNodes)
     ) {
+      clearProbeCachesForPath(ffmpegPath);
       return null;
     }
-    libplaceboCache.set(ffmpegPath, parsed.hasLibplacebo);
-    hwEncodersCache.set(ffmpegPath, parsed.hardwareEncoders);
+    const key = `${binStat.mtimeMs}:${binStat.size}:${renderNodes.join(",")}`;
+    libplaceboCache.set(ffmpegPath, { key, value: parsed.hasLibplacebo });
+    hwEncodersCache.set(ffmpegPath, { key, value: parsed.hardwareEncoders });
     return parsed;
   } catch {
+    clearProbeCachesForPath(ffmpegPath);
     return null;
   }
 }
@@ -532,7 +552,11 @@ async function runCommandText(cmd: string[]): Promise<string | null> {
   try {
     const [command, ...args] = cmd;
     if (!command) return null;
-    const result = await runProcess(command, args, { captureStdout: true, captureStderr: false });
+    const result = await runProcess(command, args, {
+      captureStdout: true,
+      captureStderr: false,
+      timeoutMs: 5000,
+    });
     return result.exitCode === 0 ? result.stdout.trim() : null;
   } catch {
     return null;
@@ -671,7 +695,7 @@ async function probeSingleEncoder(
           "-",
         ];
 
-    return (await runProcessExitCode(args[0]!, args.slice(1))) === 0;
+    return (await runProcessExitCode(args[0]!, args.slice(1), { timeoutMs: 5000 })) === 0;
   } catch {
     return false;
   }
@@ -682,6 +706,7 @@ async function listAvailableEncoders(ffmpegPath: string): Promise<Set<string>> {
     const result = await runProcess(ffmpegPath, ["-hide_banner", "-encoders"], {
       captureStdout: true,
       captureStderr: false,
+      timeoutMs: 5000,
     });
     if (result.exitCode !== 0) return new Set();
     const names = new Set<string>();
@@ -714,8 +739,9 @@ async function findVaapiRenderNodes(): Promise<string[]> {
  */
 export const detectHardwareEncoders = (ffmpegPath: string): Effect.Effect<HardwareEncoderInfo[]> =>
   Effect.promise(async () => {
+    const fingerprint = await getProbeFingerprint(ffmpegPath);
     const cached = hwEncodersCache.get(ffmpegPath);
-    if (cached !== undefined) return cached;
+    if (cached && fingerprint !== null && cached.key === fingerprint) return cached.value;
 
     const available = await listAvailableEncoders(ffmpegPath);
     const backends: readonly {
@@ -815,14 +841,30 @@ export const detectHardwareEncoders = (ffmpegPath: string): Effect.Effect<Hardwa
 
     const rawResults = await Promise.all(probeJobs);
     const detected: HardwareEncoderInfo[] = [];
-    const seenVendors = new Set<HardwareVendor>();
+    const seenKeys = new Set<string>();
     for (const info of rawResults) {
-      if (!info || seenVendors.has(info.vendor)) continue;
-      seenVendors.add(info.vendor);
+      if (!info) continue;
+      const key = `${info.backend}:${info.vaapiDevice ?? ""}`;
+      if (seenKeys.has(key)) continue;
+      if (
+        info.backend === "vaapi" &&
+        detected.some(
+          (kept) =>
+            kept.vendor === info.vendor &&
+            kept.backend !== "vaapi" &&
+            (!info.h264 || Boolean(kept.h264)) &&
+            (!info.h265 || Boolean(kept.h265)),
+        )
+      ) {
+        continue;
+      }
+      seenKeys.add(key);
       detected.push(info);
     }
 
-    hwEncodersCache.set(ffmpegPath, detected);
+    if (fingerprint !== null) {
+      hwEncodersCache.set(ffmpegPath, { key: fingerprint, value: detected });
+    }
     return detected;
   });
 
@@ -831,28 +873,37 @@ export const detectHardwareEncoders = (ffmpegPath: string): Effect.Effect<Hardwa
  */
 export const checkLibplaceboSupport = (ffmpegPath: string): Effect.Effect<boolean> =>
   Effect.promise(async () => {
+    const fingerprint = await getProbeFingerprint(ffmpegPath);
     const cached = libplaceboCache.get(ffmpegPath);
-    if (cached !== undefined) return cached;
+    if (cached && fingerprint !== null && cached.key === fingerprint) return cached.value;
 
     try {
       const ok =
-        (await runProcessExitCode(ffmpegPath, [
-          "-v",
-          "error",
-          "-f",
-          "lavfi",
-          "-i",
-          "color=c=black:s=16x16:d=0.04",
-          "-vf",
-          "libplacebo=format=yuv420p",
-          "-f",
-          "null",
-          "-",
-        ])) === 0;
-      libplaceboCache.set(ffmpegPath, ok);
+        (await runProcessExitCode(
+          ffmpegPath,
+          [
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=black:s=16x16:d=0.04",
+            "-vf",
+            "libplacebo=format=yuv420p",
+            "-f",
+            "null",
+            "-",
+          ],
+          { timeoutMs: 5000 },
+        )) === 0;
+      if (fingerprint !== null) {
+        libplaceboCache.set(ffmpegPath, { key: fingerprint, value: ok });
+      }
       return ok;
     } catch {
-      libplaceboCache.set(ffmpegPath, false);
+      if (fingerprint !== null) {
+        libplaceboCache.set(ffmpegPath, { key: fingerprint, value: false });
+      }
       return false;
     }
   });
@@ -1057,6 +1108,10 @@ export const installToolchain = (
           Effect.retry({
             schedule: Schedule.exponential("500 millis"),
             times: 2,
+            while: (err) =>
+              err.reason !== "checksum-mismatch" &&
+              err.reason !== "not-found" &&
+              !/\(404\s/.test(err.message),
           }),
         );
 
@@ -1119,7 +1174,11 @@ export const installToolchain = (
       }
 
       const [okFfmpeg, okFfprobe] = yield* Effect.promise(() =>
-        Promise.all([isRunnableBinary(foundFfmpeg), isRunnableBinary(foundFfprobe)]),
+        // First execution of downloaded binaries (e.g. under Rosetta 2 or AV scanning) can exceed 3s.
+        Promise.all([
+          isRunnableBinary(foundFfmpeg, 15_000),
+          isRunnableBinary(foundFfprobe, 15_000),
+        ]),
       );
       if (!okFfmpeg || !okFfprobe) {
         return yield* new ToolchainError({
@@ -1174,10 +1233,17 @@ export const installToolchain = (
     }),
   );
 
-let inFlightInstall: Promise<ToolchainPaths> | null = null;
+const inFlightInstalls = new Map<string, Promise<ToolchainPaths>>();
 
 export interface EnsureToolchainOptions {
   readonly targetDir?: string;
+}
+
+function normalizeInstallKey(dirPath: string): string {
+  const resolved = resolve(dirPath);
+  return process.platform === "win32" || process.platform === "darwin"
+    ? resolved.toLowerCase()
+    : resolved;
 }
 
 function resolveInstallTargetDir(selectedDir: string): string {
@@ -1192,7 +1258,7 @@ function resolveInstallTargetDir(selectedDir: string): string {
  * Ensures `ffmpeg` and `ffprobe` are available, downloading if missing.
  * When `options.targetDir` is provided, creates an `ffmpeg` subdirectory inside it
  * (unless the selected folder is already named `ffmpeg`), checks it first, and installs there.
- * Deduplicates concurrent calls within the same process.
+ * Deduplicates concurrent calls per normalized target directory within the same process.
  */
 export const ensureToolchain = (
   onProgress?: (progress: InstallProgress) => void,
@@ -1231,14 +1297,19 @@ export const ensureToolchain = (
       }
     }
 
-    if (!inFlightInstall) {
-      inFlightInstall = Effect.runPromise(installToolchain(onProgress, targetDir)).finally(() => {
-        inFlightInstall = null;
+    const installKey = normalizeInstallKey(targetDir ?? resolveManagedBinDir());
+    let installPromise = inFlightInstalls.get(installKey);
+    if (!installPromise) {
+      installPromise = Effect.runPromise(installToolchain(onProgress, targetDir)).finally(() => {
+        if (inFlightInstalls.get(installKey) === installPromise) {
+          inFlightInstalls.delete(installKey);
+        }
       });
+      inFlightInstalls.set(installKey, installPromise);
     }
 
     return yield* Effect.tryPromise({
-      try: () => inFlightInstall!,
+      try: () => installPromise!,
       catch: (err) =>
         err instanceof ToolchainError
           ? err
@@ -1360,9 +1431,25 @@ export class ToolchainService extends Context.Service<ToolchainService, Toolchai
   "@postkit/media/ToolchainService",
 ) {}
 
-export const ToolchainLive = Layer.succeed(ToolchainService, {
-  ensure: ensureToolchain,
+const liveToolchain = {
   status: getToolchainStatus,
   supportsLibplacebo: checkLibplaceboSupport,
   detectHardwareEncoders,
-});
+};
+
+// A desktop job provides this layer once. Share validation between its probes,
+// encoders and parallel items, then recheck the configured paths on the next job.
+export const ToolchainLive = Layer.effect(
+  ToolchainService,
+  Effect.gen(function* () {
+    const checked = yield* Effect.cached(ensureToolchain());
+    return {
+      ...liveToolchain,
+      ensure: (onProgress) => (onProgress ? ensureToolchain(onProgress) : checked),
+    } satisfies ToolchainServiceShape;
+  }),
+);
+
+/** All steps of one workflow share the binaries verified at the start of the run. */
+export const toolchainForRun = (paths: ToolchainPaths) =>
+  Layer.succeed(ToolchainService, { ...liveToolchain, ensure: () => Effect.succeed(paths) });

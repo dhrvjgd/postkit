@@ -5,6 +5,7 @@ directories:
   output: dist
 files:
   - "!src/**/*"
+  - "!tests/**/*"
   - "!resources/fusealign/**/*"
   - "!**/*.ccx"
   - "!electron.vite.config.{js,ts,mjs,cjs}"
@@ -28,6 +29,7 @@ nsis:
   uninstallDisplayName: ${productName}
   createDesktopShortcut: always
 mac:
+  entitlements: build/entitlements.mac.plist
   entitlementsInherit: build/entitlements.mac.plist
   notarize: false
 dmg:

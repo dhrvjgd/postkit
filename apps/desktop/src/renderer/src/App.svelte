@@ -18,17 +18,22 @@
   import SettingsView from "#lib/components/SettingsView.svelte";
   import SetupDialog from "#lib/components/SetupDialog.svelte";
   import Sidebar from "#lib/components/Sidebar.svelte";
+  import StorageView from "#lib/components/StorageView.svelte";
   import { Button } from "#lib/components/ui/button/index.js";
   import { ScrollArea } from "#lib/components/ui/scroll-area/index.js";
   import { Toaster } from "#lib/components/ui/sonner/index.js";
+  import * as Tooltip from "#lib/components/ui/tooltip/index.js";
   import { formatBytes } from "#lib/format.js";
   import { premiere } from "#lib/premiere.svelte.js";
   import { desktopRpc, extractDroppedFilePaths, isDesktopRuntime, onRpcMessage } from "#lib/rpc.js";
+  import AudioCleanupTool from "#lib/tools/AudioCleanupTool.svelte";
   import HdrToSdrTool from "#lib/tools/HdrToSdrTool.svelte";
   import TranscribeTool from "#lib/tools/TranscribeTool.svelte";
   import VocalSeparatorTool from "#lib/tools/VocalSeparatorTool.svelte";
+  import WorkflowTool from "#lib/workflows/WorkflowTool.svelte";
 
   let activeTool = $state<ToolId>("hdr-to-sdr");
+  let storageOpen = $state(false);
   let settingsOpen = $state(false);
 
   let toolchain = $state<ToolchainStatus | null>(null);
@@ -44,7 +49,16 @@
   let updateDialogOpen = $state(false);
 
   let activeJobs = $state<Record<ToolId, boolean>>({
+    workflows: false,
     "hdr-to-sdr": false,
+    "audio-cleanup": false,
+    "vocal-separator": false,
+    transcribe: false,
+  });
+  let toolBusy = $state<Record<ToolId, boolean>>({
+    workflows: false,
+    "hdr-to-sdr": false,
+    "audio-cleanup": false,
     "vocal-separator": false,
     transcribe: false,
   });
@@ -52,13 +66,19 @@
   let dragDepth = $state(0);
   const dragging = $derived(dragDepth > 0);
 
+  let workflowTool: WorkflowTool | undefined = $state();
   let hdrTool: HdrToSdrTool | undefined = $state();
+  let cleanupTool: AudioCleanupTool | undefined = $state();
   let separatorTool: VocalSeparatorTool | undefined = $state();
   let transcribeTool: TranscribeTool | undefined = $state();
 
   const toolchainReady = $derived(!isDesktopRuntime || Boolean(toolchain?.ready));
-  const anyActiveJob = $derived(
-    activeJobs["hdr-to-sdr"] || activeJobs["vocal-separator"] || activeJobs.transcribe,
+  const anyActiveJob = $derived(Object.values(activeJobs).some(Boolean));
+  const anyBusy = $derived(
+    anyActiveJob ||
+      Object.values(toolBusy).some(Boolean) ||
+      installingToolchain ||
+      pickingExistingFfmpeg,
   );
   const isUpdating = $derived(
     updateState?.phase === "downloading" || updateState?.phase === "installing",
@@ -68,6 +88,12 @@
   function setToolActive(tool: ToolId, running: boolean) {
     if (activeJobs[tool] !== running) {
       activeJobs = { ...activeJobs, [tool]: running };
+    }
+  }
+
+  function setToolBusy(tool: ToolId, busy: boolean) {
+    if (toolBusy[tool] !== busy) {
+      toolBusy = { ...toolBusy, [tool]: busy };
     }
   }
 
@@ -117,7 +143,7 @@
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       setupError = message;
-      if (!showSetupDialog && !settingsOpen) {
+      if (!showSetupDialog && !settingsOpen && !storageOpen) {
         globalError = message;
       }
       toast.error(message);
@@ -158,14 +184,29 @@
   async function dispatchPathsToTool(tool: ToolId, filePaths: string[], project?: PremiereProject) {
     if (filePaths.length === 0) return 0;
     await tick();
+    if (tool === "workflows") return (await workflowTool?.enqueuePaths(filePaths)) ?? 0;
     const target =
-      tool === "hdr-to-sdr" ? hdrTool : tool === "vocal-separator" ? separatorTool : transcribeTool;
+      tool === "hdr-to-sdr"
+        ? hdrTool
+        : tool === "audio-cleanup"
+          ? cleanupTool
+          : tool === "vocal-separator"
+            ? separatorTool
+            : transcribeTool;
     return (await target?.enqueuePaths(filePaths, project)) ?? 0;
   }
 
   async function handleHandoff(tool: ToolId, filePaths: string[], project?: PremiereProject) {
     activeTool = tool;
-    return dispatchPathsToTool(tool, filePaths, project);
+    const count = await dispatchPathsToTool(tool, filePaths, project);
+    if (count === 0 && filePaths.length > 0) {
+      toast.warning(
+        activeJobs[tool] || toolBusy[tool] || isUpdating
+          ? "Target tool is busy. Wait for the current operation to finish."
+          : "Could not add file(s) to the target tool.",
+      );
+    }
+    return count;
   }
 
   async function receivePremiere({ id, tool, filePaths, project }: PremiereHandoff) {
@@ -174,11 +215,13 @@
     try {
       if (!toolchain) await refreshToolchain();
       if (!toolchainReady) throw new Error("Finish FFmpeg setup in PostKit, then send again.");
-      if (isUpdating || activeJobs[tool])
+      if (isUpdating || activeJobs[tool] || toolBusy[tool])
         throw new Error("PostKit is busy. Wait for the current job or update to finish.");
       globalError = null;
       settingsOpen = false;
-      count = await handleHandoff(tool, filePaths, project);
+      storageOpen = false;
+      activeTool = tool;
+      count = await dispatchPathsToTool(tool, filePaths, project);
       if (!count)
         error =
           "No new clips added. Check the PostKit queue for duplicates, busy tools or unsupported media.";
@@ -196,7 +239,7 @@
 
   function handleWindowDragEnter(event: DragEvent) {
     if (!hasDraggedFiles(event)) return;
-    if (settingsOpen) return;
+    if (settingsOpen || storageOpen) return;
     event.preventDefault();
     if (event.dataTransfer) event.dataTransfer.dropEffect = "copy";
     dragDepth += 1;
@@ -204,7 +247,7 @@
 
   function handleWindowDragOver(event: DragEvent) {
     if (!hasDraggedFiles(event)) return;
-    if (settingsOpen) return;
+    if (settingsOpen || storageOpen) return;
     event.preventDefault();
     if (event.dataTransfer) event.dataTransfer.dropEffect = "copy";
   }
@@ -220,6 +263,7 @@
     event.preventDefault();
     dragDepth = 0;
 
+    if (settingsOpen || storageOpen) return;
     if (!isDesktopRuntime) return;
     if (isUpdating) {
       globalError = "Wait for the update to finish before dropping files.";
@@ -236,7 +280,6 @@
       return;
     }
 
-    if (settingsOpen) return;
     globalError = null;
     await dispatchPathsToTool(activeTool, filePaths);
   }
@@ -255,7 +298,7 @@
   }
 
   async function handleStartUpdate() {
-    if (!isDesktopRuntime || anyActiveJob || isUpdating) return;
+    if (!isDesktopRuntime || anyBusy || isUpdating) return;
     updateDialogOpen = true;
     try {
       const next = await desktopRpc.downloadAndInstallUpdate();
@@ -278,9 +321,14 @@
     void refreshToolchain();
     void refreshUpdateState();
     if (isDesktopRuntime) {
-      void desktopRpc.getPremiereStatus().then((status) => {
-        premiere.status = status;
-      });
+      void desktopRpc
+        .getPremiereStatus()
+        .then((status) => {
+          premiere.status = status;
+        })
+        .catch(() => {
+          // Ignore startup Premiere status errors.
+        });
     }
 
     window.addEventListener("dragenter", handleWindowDragEnter);
@@ -317,153 +365,217 @@
 <ModeWatcher defaultMode="dark" />
 <Toaster />
 
-<div class="bg-background text-foreground flex h-screen w-full overflow-hidden">
-  <Sidebar
-    {activeTool}
-    {activeJobs}
-    {settingsOpen}
-    onSelect={(tool) => {
-      activeTool = tool;
-      settingsOpen = false;
-    }}
-    onOpenSettings={() => {
-      setupError = null;
-      settingsOpen = true;
-    }}
-  />
+<Tooltip.Provider delayDuration={150}>
+  <div class="bg-background text-foreground flex h-screen w-full overflow-hidden">
+    <Sidebar
+      {activeTool}
+      {activeJobs}
+      {storageOpen}
+      {settingsOpen}
+      onSelect={(tool) => {
+        activeTool = tool;
+        storageOpen = false;
+        settingsOpen = false;
+      }}
+      onOpenStorage={() => {
+        storageOpen = true;
+        settingsOpen = false;
+      }}
+      onOpenSettings={() => {
+        setupError = null;
+        storageOpen = false;
+        settingsOpen = true;
+      }}
+    />
 
-  <main class="flex min-h-0 min-w-0 flex-1 flex-col">
-    <ScrollArea class="min-h-0 flex-1">
-      <div class="mx-auto flex w-full max-w-2xl flex-1 flex-col gap-4 px-6 py-6">
-        {#if updateState && (updateState.phase === "available" || updateState.phase === "downloading" || updateState.phase === "installing")}
-          <div
-            class="border-border bg-card flex items-center justify-between gap-3 rounded-lg border px-3.5 py-2.5"
-          >
-            <div class="min-w-0">
-              <p class="text-foreground text-xs font-medium">
-                Update available{updateState.availableVersion
-                  ? ` · v${updateState.availableVersion}`
-                  : ""}
-              </p>
-              <p class="text-muted-foreground text-xs">A new version of PostKit is ready.</p>
-            </div>
-            <Button disabled={anyActiveJob || isUpdating} onclick={handleStartUpdate}>
-              <HugeiconsIcon icon={Download01Icon} size={14} />
-              {isUpdating ? "Updating..." : "Update"}
-            </Button>
-          </div>
-        {/if}
-
-        {#if !isDesktopRuntime}
-          <div
-            class="border-border bg-card text-muted-foreground flex items-center gap-2 rounded-lg border px-3.5 py-2.5 text-xs"
-          >
-            <HugeiconsIcon icon={AlertCircleIcon} size={15} />
-            <span
-              >Previewing outside the desktop app. File dialogs and media engines run inside
-              Electron.</span
+    <main class="flex min-h-0 min-w-0 flex-1 flex-col">
+      <ScrollArea class="min-h-0 flex-1">
+        <div class="mx-auto flex w-full max-w-2xl flex-1 flex-col gap-4 px-6 py-6">
+          {#if updateState && (updateState.phase === "available" || updateState.phase === "downloading" || updateState.phase === "installing")}
+            <div
+              class="border-border bg-card flex items-center justify-between gap-3 rounded-lg border px-3.5 py-2.5"
             >
-          </div>
-        {/if}
-
-        {#if installProgress && toolchainReady && !settingsOpen}
-          <div class="border-border bg-card rounded-lg border p-3.5">
-            <div class="flex items-center justify-between text-xs">
-              <span class="font-medium">{installProgress.message}</span>
-              {#if installProgress.percent !== undefined}
-                <span class="text-muted-foreground tabular-nums">{installProgress.percent}%</span>
-              {/if}
-            </div>
-            {#if installProgress.percent !== undefined}
-              <div class="bg-secondary mt-2 h-1.5 w-full overflow-hidden rounded-full">
-                <div
-                  class="bg-primary h-full transition-all duration-150"
-                  style:width={`${installProgress.percent}%`}
-                ></div>
+              <div class="min-w-0">
+                <p class="text-foreground text-xs font-medium">
+                  Update available{updateState.availableVersion
+                    ? ` · v${updateState.availableVersion}`
+                    : ""}
+                </p>
+                <p class="text-muted-foreground text-xs">A new version of PostKit is ready.</p>
               </div>
-            {/if}
-          </div>
-        {/if}
+              <Button disabled={anyBusy || isUpdating} onclick={handleStartUpdate}>
+                <HugeiconsIcon icon={Download01Icon} size={14} />
+                {isUpdating ? "Updating..." : "Update"}
+              </Button>
+            </div>
+          {/if}
 
-        {#if globalError}
-          <div
-            class="border-destructive/40 bg-destructive/10 text-destructive flex items-start gap-2.5 rounded-lg border p-3 text-xs"
-          >
-            <HugeiconsIcon icon={AlertCircleIcon} size={15} class="mt-0.5 shrink-0" />
-            <p class="min-w-0 flex-1 break-words">{globalError}</p>
-            <button
-              type="button"
-              aria-label="Dismiss error"
-              class="cursor-pointer opacity-70 hover:opacity-100"
-              onclick={() => (globalError = null)}
+          {#if !isDesktopRuntime}
+            <div
+              class="border-border bg-card text-muted-foreground flex items-center gap-2 rounded-lg border px-3.5 py-2.5 text-xs"
             >
-              <HugeiconsIcon icon={Cancel01Icon} size={14} />
-            </button>
+              <HugeiconsIcon icon={AlertCircleIcon} size={15} />
+              <span
+                >Previewing outside the desktop app. File dialogs and media engines run inside
+                Electron.</span
+              >
+            </div>
+          {/if}
+
+          {#if installProgress && toolchainReady && !settingsOpen && !storageOpen}
+            <div class="border-border bg-card rounded-lg border p-3.5">
+              <div class="flex items-center justify-between text-xs">
+                <span class="font-medium">{installProgress.message}</span>
+                {#if installProgress.percent !== undefined}
+                  <span class="text-muted-foreground tabular-nums">{installProgress.percent}%</span>
+                {/if}
+              </div>
+              <div class="bg-secondary mt-2 h-1.5 w-full overflow-hidden rounded-full">
+                {#if installProgress.percent !== undefined}
+                  <div
+                    class="bg-primary h-full transition-all duration-150"
+                    style:width={`${installProgress.percent}%`}
+                  ></div>
+                {:else}
+                  <div class="bg-primary h-full w-1/3 animate-pulse rounded-full"></div>
+                {/if}
+              </div>
+            </div>
+          {/if}
+
+          {#if globalError}
+            <div
+              class="border-destructive/40 bg-destructive/10 text-destructive flex items-start gap-2.5 rounded-lg border p-3 text-xs"
+            >
+              <HugeiconsIcon icon={AlertCircleIcon} size={15} class="mt-0.5 shrink-0" />
+              <p class="min-w-0 flex-1 break-words">{globalError}</p>
+              <button
+                type="button"
+                aria-label="Dismiss error"
+                class="cursor-pointer opacity-70 hover:opacity-100"
+                onclick={() => (globalError = null)}
+              >
+                <HugeiconsIcon icon={Cancel01Icon} size={14} />
+              </button>
+            </div>
+          {/if}
+
+          <!-- Keep all tools mounted so switching tabs preserves queues and running progress -->
+          <div class={!settingsOpen && !storageOpen && activeTool === "workflows" ? "" : "hidden"}>
+            <WorkflowTool
+              bind:this={workflowTool}
+              {toolchain}
+              {toolchainReady}
+              {isUpdating}
+              cleanup={cleanupTool?.modelStatus()}
+              transcribe={transcribeTool?.modelStatus()}
+              separator={separatorTool?.modelStatus()}
+              onInstallToolchain={handleInstallToolchain}
+              onActiveJobChange={(running) => setToolActive("workflows", running)}
+              onSetup={(tool) => {
+                if (tool === "premiere") {
+                  storageOpen = false;
+                  settingsOpen = true;
+                } else if (tool === "fusealign") {
+                  storageOpen = false;
+                  activeTool = "transcribe";
+                  transcribeTool?.openAlignerSetup();
+                } else {
+                  storageOpen = false;
+                  activeTool = tool;
+                }
+              }}
+            />
           </div>
-        {/if}
 
-        <!-- Keep all tools mounted so switching tabs preserves queues and running progress -->
-        <div class={!settingsOpen && activeTool === "hdr-to-sdr" ? "" : "hidden"}>
-          <HdrToSdrTool
-            bind:this={hdrTool}
-            {toolchain}
-            {toolchainReady}
-            {installProgress}
-            {installingToolchain}
-            {isUpdating}
-            onInstallToolchain={handleInstallToolchain}
-            onActiveJobChange={(running) => setToolActive("hdr-to-sdr", running)}
-            onHandoff={handleHandoff}
-          />
-        </div>
+          <div class={!settingsOpen && !storageOpen && activeTool === "hdr-to-sdr" ? "" : "hidden"}>
+            <HdrToSdrTool
+              bind:this={hdrTool}
+              {toolchain}
+              {toolchainReady}
+              {installProgress}
+              {installingToolchain}
+              {isUpdating}
+              onInstallToolchain={handleInstallToolchain}
+              onActiveJobChange={(running) => setToolActive("hdr-to-sdr", running)}
+              onHandoff={handleHandoff}
+            />
+          </div>
 
-        <div class={!settingsOpen && activeTool === "vocal-separator" ? "" : "hidden"}>
-          <VocalSeparatorTool
-            bind:this={separatorTool}
-            {toolchain}
-            {toolchainReady}
-            {isUpdating}
-            onInstallToolchain={handleInstallToolchain}
-            onActiveJobChange={(running) => setToolActive("vocal-separator", running)}
-            onHandoff={handleHandoff}
-          />
-        </div>
+          <div
+            class={!settingsOpen && !storageOpen && activeTool === "audio-cleanup" ? "" : "hidden"}
+          >
+            <AudioCleanupTool
+              bind:this={cleanupTool}
+              {toolchain}
+              {toolchainReady}
+              {isUpdating}
+              onInstallToolchain={handleInstallToolchain}
+              onActiveJobChange={(running) => setToolActive("audio-cleanup", running)}
+              onBusyChange={(busy) => setToolBusy("audio-cleanup", busy)}
+              onHandoff={handleHandoff}
+            />
+          </div>
 
-        <div class={!settingsOpen && activeTool === "transcribe" ? "" : "hidden"}>
-          <TranscribeTool
-            bind:this={transcribeTool}
-            {toolchain}
-            {toolchainReady}
-            {isUpdating}
-            onInstallToolchain={handleInstallToolchain}
-            onActiveJobChange={(running) => setToolActive("transcribe", running)}
-          />
-        </div>
+          <div
+            class={!settingsOpen && !storageOpen && activeTool === "vocal-separator"
+              ? ""
+              : "hidden"}
+          >
+            <VocalSeparatorTool
+              bind:this={separatorTool}
+              {toolchain}
+              {toolchainReady}
+              {isUpdating}
+              onInstallToolchain={handleInstallToolchain}
+              onActiveJobChange={(running) => setToolActive("vocal-separator", running)}
+              onBusyChange={(busy) => setToolBusy("vocal-separator", busy)}
+              onHandoff={handleHandoff}
+            />
+          </div>
 
-        {#if settingsOpen}
-          <SettingsView
-            {toolchain}
-            {installProgress}
-            installing={installingToolchain}
-            pickingExisting={pickingExistingFfmpeg}
-            {anyActiveJob}
-            {isUpdating}
-            error={setupError}
-            onDownload={handleInstallToolchain}
-            onUseExisting={handleUseExistingFfmpeg}
-            onRuntimeChanged={(runtime) => {
-              if (runtime === "bsroformer") {
+          <div class={!settingsOpen && !storageOpen && activeTool === "transcribe" ? "" : "hidden"}>
+            <TranscribeTool
+              bind:this={transcribeTool}
+              {toolchain}
+              {toolchainReady}
+              {isUpdating}
+              onInstallToolchain={handleInstallToolchain}
+              onActiveJobChange={(running) => setToolActive("transcribe", running)}
+              onBusyChange={(busy) => setToolBusy("transcribe", busy)}
+            />
+          </div>
+
+          {#if storageOpen}
+            <StorageView
+              busy={anyBusy}
+              {isUpdating}
+              onStorageChanged={() => {
+                void cleanupTool?.refreshStatus();
                 void separatorTool?.refreshStatus();
-              } else {
                 void transcribeTool?.refreshStatus();
-              }
-            }}
-          />
-        {/if}
-      </div>
-    </ScrollArea>
-  </main>
-</div>
+              }}
+            />
+          {/if}
+
+          {#if settingsOpen}
+            <SettingsView
+              {toolchain}
+              {installProgress}
+              installing={installingToolchain}
+              pickingExisting={pickingExistingFfmpeg}
+              busy={anyBusy}
+              {isUpdating}
+              error={setupError}
+              onDownload={handleInstallToolchain}
+              onUseExisting={handleUseExistingFfmpeg}
+            />
+          {/if}
+        </div>
+      </ScrollArea>
+    </main>
+  </div>
+</Tooltip.Provider>
 
 <DropOverlay visible={dragging} {activeTool} />
 

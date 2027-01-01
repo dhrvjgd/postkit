@@ -20,6 +20,5 @@ export class ProbeError extends Data.TaggedError("ProbeError")<{
 
 export class ConversionError extends Data.TaggedError("ConversionError")<{
   readonly message: string;
-  readonly cancelled?: boolean;
   readonly cause?: unknown;
 }> {}

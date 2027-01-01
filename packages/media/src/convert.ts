@@ -1,6 +1,14 @@
-import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { mkdir, rename, rm } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { mkdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import type { Readable } from "node:stream";
@@ -8,6 +16,7 @@ import type { Readable } from "node:stream";
 import { Effect } from "effect";
 
 import { ConversionError, type ProbeError, type ToolchainError } from "./errors.js";
+import { publishOutput } from "./output.js";
 import { probeVideo } from "./probe.js";
 import { readStreamToString, spawnProcess } from "./process.js";
 import { ToolchainService } from "./toolchain.js";
@@ -365,18 +374,33 @@ const CPU_REINHARD_NATURAL_MIN_PEAK = 20;
 const cachedNaturalShaderPaths = new Map<NaturalShaderMode, string>();
 
 function ensureNaturalToneMapShaderPath(mode: NaturalShaderMode): string {
+  const hookSource = buildNaturalHookSource(mode);
   const cached = cachedNaturalShaderPaths.get(mode);
   if (cached && existsSync(cached)) {
-    return cached;
+    try {
+      if (readFileSync(cached, "utf8") === hookSource) {
+        return cached;
+      }
+    } catch {
+      // Rewrite below if unreadable.
+    }
   }
 
-  const hookSource = buildNaturalHookSource(mode);
   const uid = typeof process.getuid === "function" ? String(process.getuid()) : "default";
   const dir = join(tmpdir(), `postkit-shaders-${uid}`);
   const hash = createHash("sha256").update(hookSource).digest("hex").slice(0, 12);
   const shaderPath = join(dir, `natural-${mode}-${hash}.hook`);
 
-  mkdirSync(dir, { recursive: true });
+  if (typeof process.getuid === "function") {
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const dirStat = lstatSync(dir);
+    if (dirStat.isSymbolicLink() || !dirStat.isDirectory() || dirStat.uid !== process.getuid()) {
+      throw new Error(`Shader cache directory ${dir} is unsafe or not owned by the current user.`);
+    }
+  } else {
+    mkdirSync(dir, { recursive: true });
+  }
+
   let needsWrite = true;
   if (existsSync(shaderPath)) {
     try {
@@ -387,12 +411,13 @@ function ensureNaturalToneMapShaderPath(mode: NaturalShaderMode): string {
   }
 
   if (needsWrite) {
+    const tmpPath = join(dir, `.natural-${mode}-${hash}-${randomUUID()}.tmp`);
     try {
-      writeFileSync(shaderPath, hookSource, { encoding: "utf8", flag: "wx" });
+      writeFileSync(tmpPath, hookSource, { encoding: "utf8", mode: 0o600 });
+      renameSync(tmpPath, shaderPath);
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") {
-        throw error;
-      }
+      rmSync(tmpPath, { force: true });
+      throw error;
     }
   }
 
@@ -588,7 +613,7 @@ const runFfmpegAttempt = (
   encoderPlan: VideoEncoderPlan,
   useHwDecode: boolean,
   onProgress?: (progress: ConvertProgress) => void,
-): Effect.Effect<void, ConversionError> =>
+): Effect.Effect<string, ConversionError> =>
   Effect.scoped(
     Effect.gen(function* () {
       const tempPath = makeTempOutputPath(options.outputPath);
@@ -616,19 +641,13 @@ const runFfmpegAttempt = (
               cause,
             }),
         }),
-        (child, exit) =>
+        (child) =>
           Effect.promise(async () => {
             if (child.exitCode() === null) {
               killChildProcess(child);
               await child.exited.catch(() => {});
             }
-            if (exit._tag === "Failure") {
-              await rm(tempPath, {
-                force: true,
-                maxRetries: 5,
-                retryDelay: 50,
-              }).catch(() => {});
-            }
+            await rm(tempPath, { force: true, maxRetries: 5, retryDelay: 50 }).catch(() => {});
           }),
       );
 
@@ -733,16 +752,33 @@ const runFfmpegAttempt = (
         });
       }
 
-      yield* Effect.tryPromise({
-        try: () => rename(tempPath, options.outputPath),
+      return yield* Effect.tryPromise({
+        try: (signal) => publishOutput(tempPath, options.outputPath, signal),
         catch: (cause) =>
           new ConversionError({
-            message: `Failed moving converted file to ${options.outputPath}`,
+            message: `Cannot save converted file to ${options.outputPath}`,
             cause,
           }),
       });
     }),
   );
+
+const NON_RETRYABLE_CONVERSION_PATTERNS = [
+  /no space left on device/i,
+  /\benospc\b/i,
+  /read-only file system/i,
+  /cannot create output directory/i,
+  /cannot save converted file/i,
+  /invalid data found when processing input/i,
+  /moov atom not found/i,
+  /corrupt/i,
+  /disk quota exceeded/i,
+  /error opening (?:input|output)\b[^\n]*(?:no such file or directory|permission denied|\beacces\b|\beperm\b)/i,
+];
+
+export function isNonRetryableConversionError(message: string): boolean {
+  return NON_RETRYABLE_CONVERSION_PATTERNS.some((pattern) => pattern.test(message));
+}
 
 /**
  * Converts an HDR (or untagged) video file to color-accurate SDR using `libplacebo`
@@ -848,10 +884,7 @@ export const convertHdrToSdr = (
       }
     }
 
-    let usedAttempt = attempts[0]!;
-    let lastError: ConversionError | null = null;
-
-    for (const attemptSpec of attempts) {
+    for (const [index, attemptSpec] of attempts.entries()) {
       const res = yield* runFfmpegAttempt(
         ffmpegPath,
         options,
@@ -863,23 +896,18 @@ export const convertHdrToSdr = (
       ).pipe(Effect.result);
 
       if (res._tag === "Success") {
-        usedAttempt = attemptSpec;
-        lastError = null;
-        break;
+        return {
+          outputPath: res.success,
+          engineUsed: attemptSpec.engine,
+          videoEncoder: attemptSpec.plan.encoderName,
+          durationMs: Date.now() - startedAt,
+        };
       }
-      lastError = res.failure;
+      if (index === attempts.length - 1 || isNonRetryableConversionError(res.failure.message)) {
+        return yield* res.failure;
+      }
     }
-
-    if (lastError) {
-      return yield* lastError;
-    }
-
-    return {
-      outputPath: options.outputPath,
-      engineUsed: usedAttempt.engine,
-      videoEncoder: usedAttempt.plan.encoderName,
-      durationMs: Date.now() - startedAt,
-    };
+    return yield* new ConversionError({ message: "No compatible encoder is available." });
   });
 
 export interface BatchConvertCallbacks {
@@ -922,7 +950,11 @@ export const convertBatchHdrToSdr = (
       yield* toolchain.detectHardwareEncoders(ffmpegPath);
     }
 
-    const concurrency = Math.max(1, Math.min(8, Math.floor(options.concurrency ?? 2)));
+    const rawConcurrency = options.concurrency;
+    const concurrency =
+      typeof rawConcurrency === "number" && Number.isFinite(rawConcurrency)
+        ? Math.max(1, Math.min(8, Math.floor(rawConcurrency)))
+        : 2;
 
     const results = yield* Effect.forEach(
       options.items,

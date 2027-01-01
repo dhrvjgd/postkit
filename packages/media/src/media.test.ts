@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -7,12 +7,14 @@ import { Cause, Effect, Exit, Fiber } from "effect";
 
 import {
   buildConversionArgs,
+  checkLibplaceboSupport,
   convertBatchHdrToSdr,
   convertHdrToSdr,
   type ConvertProgress,
   detectHardwareEncoders,
   escapeFfmpegFilterValue,
   getToolchainStatus,
+  isNonRetryableConversionError,
   probeVideo,
   probeVideos,
   probeVideosSettled,
@@ -20,6 +22,8 @@ import {
   resolveManagedBinDir,
   ToolchainLive,
 } from "./index.js";
+import * as processes from "./process.js";
+import { testCli } from "./test-cli.js";
 
 let workDir = "";
 let hdrInput = "";
@@ -111,6 +115,63 @@ describe("@postkit/media", () => {
     expect(secondStatus.ffmpegPath).toBe(firstStatus.ffmpegPath);
   }, 15_000);
 
+  test("parallel items share binary checks within a job and recheck on the next job", async () => {
+    const paths = await Effect.runPromise(resolveExistingToolchain());
+    const run = spyOn(processes, "runProcessExitCode");
+    try {
+      const job = Effect.all([probeVideo(hdrInput), probeVideo(sdrInput)], {
+        concurrency: 2,
+      }).pipe(Effect.provide(ToolchainLive));
+      for (const count of [1, 2]) {
+        await Effect.runPromise(job);
+        for (const path of [paths!.ffmpegPath, paths!.ffprobePath]) {
+          const calls = run.mock.calls.filter(
+            ([bin, args]) => bin === path && args[0] === "-version",
+          );
+          expect(calls).toHaveLength(count);
+        }
+      }
+    } finally {
+      run.mockRestore();
+    }
+  });
+
+  test("invalidates libplacebo probe cache when binary changes", async () => {
+    const path = join(workDir, "fake-ffmpeg");
+    const fakeBin = await testCli(path, "process.exit(1);");
+    expect(await Effect.runPromise(checkLibplaceboSupport(fakeBin))).toBe(false);
+
+    // Replace the executable in place. The previous result must not survive.
+    await testCli(path, 'console.log("updated binary"); process.exit(0);');
+    expect(await Effect.runPromise(checkLibplaceboSupport(fakeBin))).toBe(true);
+  }, 30_000);
+
+  test("allows fallback on missing hardware libs/devices while aborting non-retryable I/O errors", () => {
+    const missingVaapi = [
+      "[CUDA @ 0x563641411c40] Cannot load libcuda.so.1",
+      "Device creation failed: -1.",
+      "implib-gen: libva-drm.so.2: failed to load library 'libva-drm.so.2' via dlopen: libva-drm.so.2: cannot open shared object file: No such file or directory",
+      'ffmpeg: libva-drm.so.2.init.c:122: load_library: Assertion `0 && "Assertion in generated code"\' failed.',
+    ].join("\n");
+    expect(isNonRetryableConversionError(missingVaapi)).toBe(false);
+    expect(
+      isNonRetryableConversionError(
+        "[AVHWDeviceContext @ 0x1] Failed to open /dev/dri/renderD128: Permission denied.",
+      ),
+    ).toBe(false);
+
+    expect(
+      isNonRetryableConversionError("[in#0 @ 0x1] Error opening input: No such file or directory"),
+    ).toBe(true);
+    expect(
+      isNonRetryableConversionError(
+        "[out#0/mp4 @ 0x1] Error opening output /tmp/out.mp4: Permission denied",
+      ),
+    ).toBe(true);
+    expect(isNonRetryableConversionError("No space left on device")).toBe(true);
+    expect(isNonRetryableConversionError("moov atom not found")).toBe(true);
+  });
+
   test("rejects identical input and output paths", async () => {
     const exit = await Effect.runPromiseExit(
       convertHdrToSdr({
@@ -124,6 +185,39 @@ describe("@postkit/media", () => {
     );
     expect(Exit.isFailure(exit)).toBe(true);
   });
+
+  test("concurrent HDR exports keep existing files and return distinct published paths", async () => {
+    const path = join(workDir, "existing.mp4");
+    await Bun.write(path, "original");
+    const result = await Effect.runPromise(
+      convertBatchHdrToSdr({
+        concurrency: 2,
+        items: ["one", "two"].map((id) => ({
+          id,
+          inputPath: hdrInput,
+          outputPath: path,
+          format: "mp4",
+          codec: "h264",
+          toneMap: "natural",
+          quality: "balanced",
+          encoderPreference: "cpu",
+          preferLibplacebo: false,
+        })),
+      }).pipe(Effect.provide(ToolchainLive)),
+    );
+    expect(result.completedCount).toBe(2);
+    expect(Bun.file(path).size).toBe(8);
+    expect(await Bun.file(path).text()).toBe("original");
+    const paths = result.results.flatMap((item) =>
+      item.status === "completed" ? [item.result.outputPath] : [],
+    );
+    expect(paths.sort()).toEqual([
+      join(workDir, "existing (2).mp4"),
+      join(workDir, "existing (3).mp4"),
+    ]);
+    for (const file of paths) expect(Bun.file(file).size).toBeGreaterThan(100);
+    expect((await readdir(workDir)).filter((name) => name.includes(".postkit-"))).toEqual([]);
+  }, 15_000);
 
   test("probeVideo classifies HDR10 and SDR inputs accurately", async () => {
     const hdrInfo = await Effect.runPromise(
@@ -143,6 +237,26 @@ describe("@postkit/media", () => {
     expect(sdrInfo.isHdr).toBe(false);
     expect(sdrInfo.hdrType).toBe("sdr");
     expect(sdrInfo.colorPrimaries).toBe("bt709");
+
+    const bt2020Sdr = join(workDir, "sample_bt2020_sdr.mp4");
+    await runFfmpeg([
+      "-f",
+      "lavfi",
+      "-i",
+      "testsrc2=size=160x90:rate=24:duration=0.2",
+      "-vf",
+      "format=yuv420p,setparams=color_primaries=bt2020:color_trc=bt709:colorspace=bt2020nc",
+      "-c:v",
+      "libx264",
+      "-preset",
+      "ultrafast",
+      bt2020Sdr,
+    ]);
+    const bt2020SdrInfo = await Effect.runPromise(
+      probeVideo(bt2020Sdr).pipe(Effect.provide(ToolchainLive)),
+    );
+    expect(bt2020SdrInfo.isHdr).toBe(false);
+    expect(bt2020SdrInfo.hdrType).toBe("sdr");
   });
 
   test("converts HDR10 to SDR MP4 with bt.2446a, bt709 tags, and progress updates", async () => {

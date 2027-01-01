@@ -4,6 +4,7 @@
   import type { PremiereReleaseInfo } from "@postkit/media/rpc";
   import { toast } from "svelte-sonner";
 
+  import Hint from "#lib/components/Hint.svelte";
   import { Badge } from "#lib/components/ui/badge/index.js";
   import { Button } from "#lib/components/ui/button/index.js";
   import * as Select from "#lib/components/ui/select/index.js";
@@ -92,20 +93,27 @@
         {/if}
       </div>
       <p class="text-muted-foreground text-xs">
-        Use PostKit in Premiere Pro to transcribe clips, separate audio stems, and convert HDR footage to SDR.
+        Use PostKit in Premiere Pro to transcribe clips, separate audio stems, and convert HDR
+        footage to SDR.
       </p>
     </div>
-    <Button
-      variant={status.enabled ? "ghost" : "outline"}
-      size="sm"
-      disabled={busy}
-      title={status.enabled
+    <Hint
+      text={status.enabled
         ? "Disable the connection and revoke the pairing key"
         : "Enable the local connection"}
-      onclick={() => perform(status.enabled ? "disable" : "enable")}
     >
-      {status.enabled ? "Disable" : "Enable"}
-    </Button>
+      {#snippet children(props)}
+        <Button
+          {...props}
+          variant={status.enabled ? "ghost" : "outline"}
+          size="sm"
+          disabled={busy}
+          onclick={() => perform(status.enabled ? "disable" : "enable")}
+        >
+          {status.enabled ? "Disable" : "Enable"}
+        </Button>
+      {/snippet}
+    </Hint>
   </div>
 
   {#if error || status.error}
@@ -182,13 +190,18 @@
         </Button>
       </div>
     {:else}
-      <p class="text-muted-foreground truncate text-xs" title={status.project?.name}>
-        {#if status.project}
-          Active project <span class="text-foreground ml-1 font-medium">{status.project.name}</span>
-        {:else}
-          Open a project in Premiere Pro to receive files.
-        {/if}
-      </p>
+      <Hint text={status.project?.name} stripTriggerAttrs>
+        {#snippet children(props)}
+          <p {...props} class="text-muted-foreground truncate text-xs">
+            {#if status.project}
+              Active project
+              <span class="text-foreground ml-1 font-medium">{status.project.name}</span>
+            {:else}
+              Open a project in Premiere Pro to receive files.
+            {/if}
+          </p>
+        {/snippet}
+      </Hint>
     {/if}
 
     <div class="border-border/70 space-y-2 border-t pt-3">

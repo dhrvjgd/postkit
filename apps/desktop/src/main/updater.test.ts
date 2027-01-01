@@ -187,4 +187,57 @@ describe("createAppUpdaterController", () => {
     expect(controller.currentState().error).toBe("spawn EACCES");
     controller.dispose();
   });
+
+  test("keeps downloading state when downloadAndInstall is called again while jobs are active", async () => {
+    let active = false;
+    const { promise: downloadGate, resolve: releaseDownload } = Promise.withResolvers<void>();
+    const mock = createMockUpdater({
+      downloadBehavior: async () => {
+        await downloadGate;
+      },
+    });
+    const controller = createAppUpdaterController({
+      updater: mock.backend,
+      hasActiveJobs: () => active,
+      onStateChange: () => {},
+    });
+
+    await controller.checkForUpdate();
+    const first = await controller.downloadAndInstall();
+    expect(first.phase).toBe("downloading");
+
+    active = true;
+    const second = await controller.downloadAndInstall();
+    expect(second.phase).toBe("downloading");
+    expect(controller.currentState().phase).toBe("downloading");
+
+    releaseDownload();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(mock.stats().quitCalls).toBe(0);
+    controller.dispose();
+  });
+
+  test("aborts restart when jobs start during update download", async () => {
+    let active = false;
+    const mock = createMockUpdater({
+      downloadBehavior: async (callbacks) => {
+        callbacks?.onProgress?.({ percent: 50, message: "Downloading update..." });
+        active = true;
+      },
+    });
+    const controller = createAppUpdaterController({
+      updater: mock.backend,
+      hasActiveJobs: () => active,
+      onStateChange: () => {},
+    });
+
+    await controller.checkForUpdate();
+    await controller.downloadAndInstall();
+    await new Promise((r) => setTimeout(r, 20));
+
+    expect(mock.stats().quitCalls).toBe(0);
+    expect(controller.currentState().phase).toBe("error");
+    expect(controller.currentState().error).toContain("Finish or cancel active jobs");
+    controller.dispose();
+  });
 });

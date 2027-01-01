@@ -2,19 +2,19 @@
   import {
     Add01Icon,
     AlertCircleIcon,
-    AudioWave01Icon,
     Cancel01Icon,
     CheckmarkCircle02Icon,
     Delete02Icon,
     Download01Icon,
     FileAudioIcon,
     Folder01Icon,
-    InformationCircleIcon,
-    Mic01Icon,
+    KeyframesMultipleRemoveIcon,
     PlayIcon,
+    SpeachToTextIcon,
     Video01Icon,
   } from "@hugeicons/core-free-icons";
   import { HugeiconsIcon } from "@hugeicons/svelte";
+  import { DOWNLOAD_CANCELLED_MESSAGE } from "@postkit/media/rpc";
   import type {
     AudioOutputFormat,
     InstallProgress,
@@ -34,26 +34,29 @@
   import { onMount } from "svelte";
   import { toast } from "svelte-sonner";
 
+  import Hint from "#lib/components/Hint.svelte";
+  import ModelSelectItem from "#lib/components/ModelSelectItem.svelte";
   import PremiereButton from "#lib/components/PremiereButton.svelte";
   import { Attachment } from "#lib/components/ui/attachment/index.js";
   import { Button } from "#lib/components/ui/button/index.js";
   import * as Dialog from "#lib/components/ui/dialog/index.js";
   import { Input } from "#lib/components/ui/input/index.js";
-  import { ScrollArea } from "#lib/components/ui/scroll-area/index.js";
   import * as Select from "#lib/components/ui/select/index.js";
-  import { dirNameOf, formatBytes, formatDuration, normalizePathKey } from "#lib/format.js";
+  import {
+    dirNameOf,
+    formatBytes,
+    formatDuration,
+    formatModelLabel,
+    normalizePathKey,
+  } from "#lib/format.js";
   import { loadPreferences, savePreferences } from "#lib/preferences.js";
   import { autoSendToPremiere } from "#lib/premiere.svelte.js";
   import { desktopRpc, isDesktopRuntime, onRpcMessage } from "#lib/rpc.js";
 
-  interface QueueItem {
-    id: string;
+  import { type BatchItem, createBatchQueue } from "./batch-queue.js";
+
+  interface QueueItem extends BatchItem<SeparateProgress, SeparateResult> {
     media: MediaInfo;
-    premiereProject?: PremiereProject;
-    status: "queued" | "running" | "completed" | "failed" | "cancelled";
-    progress: SeparateProgress | null;
-    result: SeparateResult | null;
-    error: string | null;
   }
 
   interface Props {
@@ -62,6 +65,7 @@
     isUpdating: boolean;
     onInstallToolchain: () => Promise<void>;
     onActiveJobChange: (running: boolean) => void;
+    onBusyChange?: (busy: boolean) => void;
     onHandoff: (tool: ToolId, filePaths: string[], project?: PremiereProject) => void;
   }
 
@@ -71,6 +75,7 @@
     isUpdating,
     onInstallToolchain,
     onActiveJobChange,
+    onBusyChange,
     onHandoff,
   }: Props = $props();
 
@@ -84,6 +89,12 @@
     other: "Other",
   };
 
+  const TWO_STEM_OPTIONS: readonly { mode: SeparationMode; label: string }[] = [
+    { mode: "vocals", label: "Vocals" },
+    { mode: "instrumental", label: "Instrumental" },
+    { mode: "both", label: "Vocals + Instrumental" },
+  ];
+
   const VALID_MODEL_IDS = new Set<SeparationModelId>([
     "bs-roformer-anvuew",
     "melband-roformer-deux",
@@ -91,9 +102,9 @@
   ]);
 
   const AUDIO_FORMAT_LABELS: Record<AudioOutputFormat, string> = {
-    wav: "WAV (Lossless PCM)",
-    flac: "FLAC (Compressed lossless)",
-    mp3: "MP3 (V0 high quality)",
+    wav: "WAV (Lossless)",
+    flac: "FLAC (Lossless, smaller)",
+    mp3: "MP3 (Smallest)",
   };
 
   const PREFS_KEY = "postkit:prefs:vocal-separator";
@@ -124,6 +135,7 @@
   let status = $state<VocalSeparatorStatus | null>(null);
   let setupProgress = $state<InstallProgress | null>(null);
   let downloading = $state(false);
+  let cancellingDownload = $state(false);
   let settingUpBinary = $state(false);
   let deleting = $state(false);
   let deleteConfirmDialogOpen = $state(false);
@@ -153,17 +165,22 @@
       ? savedPrefs.outputDir
       : null,
   );
+  let outputDirIsCustom = $state(
+    typeof savedPrefs.outputDir === "string" && Boolean(savedPrefs.outputDir.trim()),
+  );
 
-  let queue = $state<QueueItem[]>([]);
-  let modelInfoDialogOpen = $state(false);
+  const batch = $state(createBatchQueue<QueueItem>(autoSendToPremiere));
+  const queue = $derived(batch.items);
   let probing = $state(false);
-  let activeJobId = $state<string | null>(null);
-  let cancelling = $state(false);
-  const repeatBatch = $derived(!queue.some((item) => item.status === "queued"));
+  const settingUp = $derived(downloading || settingUpBinary);
   let errorMessage = $state<string | null>(null);
 
   $effect(() => {
-    onActiveJobChange(Boolean(activeJobId));
+    onActiveJobChange(batch.busy);
+  });
+
+  $effect(() => {
+    onBusyChange?.(settingUp || deleting);
   });
 
   $effect(() => {
@@ -173,7 +190,7 @@
       selectedStems: [...selectedStems],
       outputFormat,
       remuxVideoMode,
-      outputDir,
+      outputDir: outputDirIsCustom ? outputDir : null,
     });
   });
 
@@ -181,16 +198,33 @@
     status?.models.find((m) => m.id === selectedModelId) ?? status?.models[0] ?? null,
   );
   const availableStems = $derived<readonly SeparationStemId[]>(
-    selectedModel?.stems ?? ["vocals", "drums", "bass", "guitar", "piano", "other"],
+    selectedModel?.stems ?? ["vocals", "instrumental"],
   );
   const effectiveSelectedStems = $derived.by(() => {
+    if (!selectedModel) return selectedStems;
     const allowed = new Set(availableStems);
     const filtered = selectedStems.filter((s) => allowed.has(s));
     return filtered.length > 0 ? filtered : [...availableStems];
   });
   const allStemsSelected = $derived(effectiveSelectedStems.length === availableStems.length);
+  const isTwoStemModel = $derived(
+    availableStems.length === 2 &&
+      availableStems.includes("vocals") &&
+      availableStems.includes("instrumental"),
+  );
+  const twoStemMode = $derived<SeparationMode>(deriveLegacyMode(effectiveSelectedStems));
+
+  function selectTwoStemMode(mode: SeparationMode) {
+    selectedStems =
+      mode === "vocals"
+        ? ["vocals"]
+        : mode === "instrumental"
+          ? ["instrumental"]
+          : ["vocals", "instrumental"];
+  }
 
   $effect(() => {
+    if (!selectedModel) return;
     const allowed = new Set(availableStems);
     const valid = selectedStems.filter((s) => allowed.has(s));
     if (valid.length === 0) {
@@ -233,14 +267,17 @@
     return "CPU";
   });
 
+  export function modelStatus() {
+    return status;
+  }
+
   export async function refreshStatus() {
     if (!isDesktopRuntime) return;
     try {
       const next = await desktopRpc.getVocalSeparatorStatus();
       status = next;
-      const installed = next.models.find((m) => m.installed);
-      if (installed && !next.models.some((m) => m.id === selectedModelId && m.installed)) {
-        selectedModelId = installed.id;
+      if (!next.models.some((m) => m.id === selectedModelId) && next.models[0]) {
+        selectedModelId = next.models[0].id;
       }
       if (
         Array.isArray(next.devices) &&
@@ -253,26 +290,10 @@
     }
   }
 
-  async function handleSetupBsRoformer() {
-    if (!isDesktopRuntime || settingUpBinary || downloading || deleting) return;
-    settingUpBinary = true;
-    errorMessage = null;
-    try {
-      status = await desktopRpc.ensureBsRoformerBinary();
-      toast.success("BSRoformer.cpp installed");
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      errorMessage = msg;
-      toast.error(msg);
-    } finally {
-      setupProgress = null;
-      settingUpBinary = false;
-    }
-  }
-
   async function handleDownloadModel(modelId: SeparationModelId = selectedModelId) {
-    if (!isDesktopRuntime || downloading || settingUpBinary || deleting) return;
+    if (!isDesktopRuntime || settingUp || deleting) return;
     downloading = true;
+    cancellingDownload = false;
     errorMessage = null;
     try {
       status = await desktopRpc.downloadSeparationModel({ modelId });
@@ -280,16 +301,59 @@
       toast.success(`${label} downloaded`);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      errorMessage = msg;
-      toast.error(msg);
+      if (msg.includes(DOWNLOAD_CANCELLED_MESSAGE)) {
+        toast.info(DOWNLOAD_CANCELLED_MESSAGE);
+      } else {
+        errorMessage = msg;
+        toast.error(msg);
+      }
+      void refreshStatus();
     } finally {
       setupProgress = null;
+      cancellingDownload = false;
       downloading = false;
     }
   }
 
+  async function handleInstallRuntime() {
+    if (!isDesktopRuntime || settingUp || deleting) return;
+    settingUpBinary = true;
+    cancellingDownload = false;
+    errorMessage = null;
+    try {
+      status = await desktopRpc.ensureBsRoformerBinary();
+      toast.success("BSRoformer.cpp runtime installed");
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.includes(DOWNLOAD_CANCELLED_MESSAGE)) {
+        toast.info(DOWNLOAD_CANCELLED_MESSAGE);
+      } else {
+        errorMessage = msg;
+        toast.error(msg);
+      }
+      void refreshStatus();
+    } finally {
+      setupProgress = null;
+      cancellingDownload = false;
+      settingUpBinary = false;
+    }
+  }
+
+  async function handleCancelDownload() {
+    if (!isDesktopRuntime || !settingUp || cancellingDownload) return;
+    cancellingDownload = true;
+    try {
+      await desktopRpc.cancelDownload({ target: "separation" });
+    } catch (err) {
+      cancellingDownload = false;
+      const msg = err instanceof Error ? err.message : String(err);
+      errorMessage = msg;
+      toast.error(msg);
+    }
+  }
+
   async function handleDeleteModel(modelId: SeparationModelId = selectedModelId) {
-    if (!isDesktopRuntime || downloading || deleting || activeJobId) return;
+    if (!isDesktopRuntime || settingUp || deleting || batch.busy) return;
     deleting = true;
     errorMessage = null;
     try {
@@ -340,8 +404,11 @@
         });
       }
       if (additions.length > 0) {
-        queue = [...queue, ...additions];
-        if (!outputDir) outputDir = dirNameOf(additions[0]!.media.filePath) || null;
+        batch.items = [...queue, ...additions];
+        if (!outputDir) {
+          outputDir = dirNameOf(additions[0]!.media.filePath) || null;
+          outputDirIsCustom = false;
+        }
       }
     }
 
@@ -359,9 +426,9 @@
       !isDesktopRuntime ||
       !toolchainReady ||
       probing ||
-      downloading ||
+      settingUp ||
       deleting ||
-      activeJobId ||
+      batch.busy ||
       isUpdating
     ) {
       return 0;
@@ -385,9 +452,9 @@
       !isDesktopRuntime ||
       !toolchainReady ||
       probing ||
-      downloading ||
+      settingUp ||
       deleting ||
-      activeJobId ||
+      batch.busy ||
       isUpdating
     ) {
       return;
@@ -405,25 +472,30 @@
   }
 
   async function handlePickOutputFolder() {
-    if (!isDesktopRuntime || activeJobId) return;
+    if (!isDesktopRuntime || batch.busy) return;
     try {
       const folder = await desktopRpc.pickOutputFolder({
         startingFolder: outputDir ?? undefined,
       });
-      if (folder) outputDir = folder;
+      if (folder) {
+        outputDir = folder;
+        outputDirIsCustom = true;
+      }
     } catch (err) {
       errorMessage = err instanceof Error ? err.message : String(err);
     }
   }
 
   function removeItem(id: string) {
-    if (activeJobId) return;
-    queue = queue.filter((q) => q.id !== id);
+    if (batch.busy) return;
+    batch.items = queue.filter((q) => q.id !== id);
+    if (queue.length === 0 && !outputDirIsCustom) outputDir = null;
   }
 
   function handleReset() {
-    if (activeJobId) return;
-    queue = [];
+    if (batch.busy) return;
+    batch.items = [];
+    if (!outputDirIsCustom) outputDir = null;
     errorMessage = null;
   }
 
@@ -432,104 +504,61 @@
       !isDesktopRuntime ||
       queue.length === 0 ||
       probing ||
-      activeJobId ||
+      batch.busy ||
       !toolReady ||
       isUpdating
     )
       return;
     errorMessage = null;
 
-    // Only an explicit repeat should process and send finished items again.
-    if (repeatBatch) {
-      queue = queue.map((item) => ({
-        ...item,
-        status: "queued",
-        progress: null,
-        result: null,
-        error: null,
-      }));
-    }
-    const pending = queue.filter((item) => item.status === "queued");
-
     try {
-      const { jobId } = await desktopRpc.startBatchSeparation({
-        items: pending.map((item) => ({
-          id: item.id,
-          inputPath: item.media.filePath,
-          outputDir: outputDir ?? dirNameOf(item.media.filePath),
-          modelId: selectedModelId,
-          mode: deriveLegacyMode(effectiveSelectedStems),
-          selectedStems: [...effectiveSelectedStems],
-          outputFormat,
-          device: selectedDevice,
-          remuxVideoInstrumental: remuxVideoMode === "instrumental",
-          remuxVideoDualTrack: remuxVideoMode === "dual",
-        })),
-      });
-      activeJobId = jobId;
+      await batch.start((pending) =>
+        desktopRpc.startBatchSeparation({
+          items: pending.map((item) => ({
+            id: item.id,
+            inputPath: item.media.filePath,
+            outputDir: outputDir ?? dirNameOf(item.media.filePath),
+            modelId: selectedModelId,
+            mode: deriveLegacyMode(effectiveSelectedStems),
+            selectedStems: [...effectiveSelectedStems],
+            outputFormat,
+            device: selectedDevice,
+            remuxVideoInstrumental: remuxVideoMode === "instrumental",
+            remuxVideoDualTrack: remuxVideoMode === "dual",
+          })),
+        }),
+      );
     } catch (err) {
       errorMessage = err instanceof Error ? err.message : String(err);
     }
   }
 
   async function handleCancel() {
-    if (!isDesktopRuntime || !activeJobId || cancelling) return;
-    cancelling = true;
-    const jobId = activeJobId;
     try {
-      await desktopRpc.cancelSeparation({ jobId });
-      if (activeJobId === jobId) {
-        activeJobId = null;
-        queue = queue.map((item) =>
-          item.status === "queued" || item.status === "running"
-            ? { ...item, status: "cancelled", progress: null }
-            : item,
-        );
-      }
+      await batch.cancel(desktopRpc.cancelSeparation);
     } catch (err) {
       errorMessage = err instanceof Error ? err.message : String(err);
-    } finally {
-      cancelling = false;
     }
-  }
-
-  function updateItem(id: string, patch: Partial<QueueItem>) {
-    queue = queue.map((item) => (item.id === id ? { ...item, ...patch } : item));
   }
 
   onMount(() => {
     void refreshStatus();
     const unsubs = [
       onRpcMessage("separationSetupProgress", (p) => {
-        setupProgress = p.stage === "ready" || (!downloading && !settingUpBinary) ? null : p;
+        setupProgress = p.stage === "ready" || !settingUp ? null : p;
       }),
-      onRpcMessage("separateItemStart", ({ jobId, itemId }) => {
-        if (jobId === activeJobId) {
-          updateItem(itemId, { status: "running", progress: null, error: null });
-        }
-      }),
-      onRpcMessage("separateItemProgress", ({ jobId, itemId, ...progress }) => {
-        if (jobId === activeJobId) {
-          updateItem(itemId, { status: "running", progress });
-        }
-      }),
-      onRpcMessage("separateItemComplete", ({ jobId, itemId, ...res }) => {
-        if (jobId === activeJobId) {
-          const item = queue.find((q) => q.id === itemId);
-          if (!item || item.status === "completed") return;
-          updateItem(itemId, { status: "completed", progress: null, result: res });
-          void autoSendToPremiere(res, item.premiereProject);
-        }
-      }),
-      onRpcMessage("separateItemError", ({ jobId, itemId, message }) => {
-        if (jobId === activeJobId) {
-          updateItem(itemId, { status: "failed", progress: null, error: message });
-        }
-      }),
+      onRpcMessage("separateItemStart", ({ jobId, itemId }) => batch.progress(jobId, itemId, null)),
+      onRpcMessage("separateItemProgress", ({ jobId, itemId, ...progress }) =>
+        batch.progress(jobId, itemId, progress),
+      ),
+      onRpcMessage("separateItemComplete", ({ jobId, itemId, ...result }) =>
+        batch.complete(jobId, itemId, result),
+      ),
+      onRpcMessage("separateItemError", ({ jobId, itemId, message }) =>
+        batch.fail(jobId, itemId, message),
+      ),
       onRpcMessage("separateBatchComplete", ({ jobId, ...res }) => {
-        if (jobId === activeJobId) {
-          activeJobId = null;
-          cancelling = false;
+        if (batch.finish(jobId, res.results)) {
           if (res.failedCount === 0) {
             toast.success(
               res.completedCount === 1
@@ -547,22 +576,10 @@
           }
         }
       }),
-      onRpcMessage("separateBatchCancelled", ({ jobId, message }) => {
-        if (jobId === activeJobId) {
-          activeJobId = null;
-          cancelling = false;
-          queue = queue.map((item) =>
-            item.status === "queued" || item.status === "running"
-              ? { ...item, status: "cancelled", progress: null }
-              : item,
-          );
-          if (message && message !== "Separation cancelled") {
-            errorMessage = message;
-            toast.error(message);
-          } else {
-            toast.info("Separation cancelled");
-          }
-        }
+      onRpcMessage("batchStopped", ({ jobId, error }) => {
+        if (!batch.stop(jobId, error)) return;
+        if (error) toast.error(error);
+        else toast.info("Separation cancelled");
       }),
     ];
     return () => {
@@ -601,55 +618,6 @@
         Setup FFmpeg
       </Button>
     </div>
-  {:else if isDesktopRuntime && status && !binaryReady}
-    <div class="border-border bg-card flex flex-col gap-3 rounded-xl border p-4">
-      <div class="flex items-center justify-between gap-4">
-        <div class="min-w-0 flex-1 space-y-0.5">
-          <h2 class="text-foreground text-sm font-medium">BSRoformer.cpp</h2>
-          <p class="text-muted-foreground text-xs">
-            One-time download to run stem separation locally.
-          </p>
-        </div>
-        {#if status.bsRoformerAutoInstallSupported}
-          <Button
-            size="sm"
-            class="shrink-0"
-            disabled={settingUpBinary}
-            onclick={handleSetupBsRoformer}
-          >
-            <HugeiconsIcon icon={Download01Icon} size={14} />
-            {settingUpBinary ? "Installing..." : "Install"}
-          </Button>
-        {/if}
-      </div>
-
-      {#if settingUpBinary && setupProgress}
-        <div class="space-y-1.5">
-          <div class="flex items-center justify-between gap-2 text-xs">
-            <span class="text-muted-foreground truncate">{setupProgress.message}</span>
-            {#if setupProgress.percent !== undefined}
-              <span class="text-foreground shrink-0 font-medium tabular-nums">
-                {setupProgress.percent}%
-              </span>
-            {/if}
-          </div>
-          <div class="bg-secondary h-1.5 w-full overflow-hidden rounded-full">
-            {#if setupProgress.percent !== undefined}
-              <div
-                class="bg-primary h-full transition-all duration-150"
-                style:width={`${setupProgress.percent}%`}
-              ></div>
-            {:else}
-              <div class="bg-primary h-full w-1/3 animate-pulse rounded-full"></div>
-            {/if}
-          </div>
-        </div>
-      {/if}
-
-      {#if status.error}
-        <p class="text-destructive text-xs break-words">{status.error}</p>
-      {/if}
-    </div>
   {:else if isDesktopRuntime && status && selectedModel}
     <div class="border-border bg-card flex flex-col gap-2 rounded-xl border px-2.5 py-2">
       <div class="flex items-center gap-2">
@@ -658,54 +626,120 @@
           <Select.Root
             type="single"
             bind:value={selectedModelId}
-            disabled={downloading || Boolean(activeJobId)}
+            disabled={settingUp || batch.busy}
           >
             <Select.Trigger class="w-full text-xs">
-              {selectedModel.label}
+              {formatModelLabel(selectedModel.label, selectedModel.sizeBytes)}
             </Select.Trigger>
             <Select.Content>
               {#each status.models as model (model.id)}
-                <Select.Item value={model.id} label={model.label} class="text-xs" />
+                <ModelSelectItem
+                  value={model.id}
+                  label={formatModelLabel(model.label, model.sizeBytes)}
+                  title={model.label}
+                  description={model.description}
+                  fields={[
+                    { label: "Best for", value: model.bestFor ?? "—" },
+                    { label: "Stems", value: `${model.stemCount ?? 2} stems`, tabular: true },
+                    {
+                      label: "Stem output",
+                      value: model.stemsLabel ?? "Vocals, Instrumental",
+                      fullWidth: true,
+                    },
+                    {
+                      label: "Sample rate",
+                      value: model.sampleRateLabel ?? "44.1 kHz stereo",
+                      tabular: true,
+                    },
+                    { label: "Size", value: formatBytes(model.sizeBytes), tabular: true },
+                  ]}
+                />
               {/each}
             </Select.Content>
           </Select.Root>
         </div>
         <div class="flex shrink-0 items-center gap-0.5">
-          <Button
-            variant="ghost"
-            size="icon-sm"
-            class="text-muted-foreground hover:text-foreground shrink-0"
-            aria-label="Model info"
-            title="Model info"
-            onclick={() => (modelInfoDialogOpen = true)}
-          >
-            <HugeiconsIcon icon={InformationCircleIcon} size={15} />
-          </Button>
           {#if selectedModel.installed}
-            <Button
-              variant="ghost"
-              size="icon-sm"
-              class="text-muted-foreground hover:text-destructive shrink-0"
-              aria-label="Delete model"
-              title="Delete model"
-              disabled={downloading || deleting || Boolean(activeJobId)}
-              onclick={() => (deleteConfirmDialogOpen = true)}
-            >
-              <HugeiconsIcon icon={Delete02Icon} size={15} />
-            </Button>
+            {#if !binaryReady}
+              {#if settingUpBinary}
+                <Hint text={cancellingDownload ? "Cancelling..." : "Cancel download"}>
+                  {#snippet children(props)}
+                    <Button
+                      {...props}
+                      variant="outline"
+                      size="icon-sm"
+                      class="shrink-0"
+                      aria-label="Cancel download"
+                      disabled={cancellingDownload}
+                      onclick={handleCancelDownload}
+                    >
+                      <HugeiconsIcon icon={Cancel01Icon} size={15} />
+                    </Button>
+                  {/snippet}
+                </Hint>
+              {:else}
+                <Hint text="Install BSRoformer.cpp runtime">
+                  {#snippet children(props)}
+                    <Button
+                      {...props}
+                      size="icon-sm"
+                      class="shrink-0"
+                      aria-label="Install runtime"
+                      disabled={settingUp || deleting || batch.busy}
+                      onclick={handleInstallRuntime}
+                    >
+                      <HugeiconsIcon icon={Download01Icon} size={15} />
+                    </Button>
+                  {/snippet}
+                </Hint>
+              {/if}
+            {/if}
+            <Hint text="Delete model">
+              {#snippet children(props)}
+                <Button
+                  {...props}
+                  variant="ghost"
+                  size="icon-sm"
+                  class="text-muted-foreground hover:text-destructive shrink-0"
+                  aria-label="Delete model"
+                  disabled={settingUp || deleting || batch.busy}
+                  onclick={() => (deleteConfirmDialogOpen = true)}
+                >
+                  <HugeiconsIcon icon={Delete02Icon} size={15} />
+                </Button>
+              {/snippet}
+            </Hint>
+          {:else if downloading}
+            <Hint text={cancellingDownload ? "Cancelling..." : "Cancel download"}>
+              {#snippet children(props)}
+                <Button
+                  {...props}
+                  variant="outline"
+                  size="icon-sm"
+                  class="shrink-0"
+                  aria-label="Cancel download"
+                  disabled={cancellingDownload}
+                  onclick={handleCancelDownload}
+                >
+                  <HugeiconsIcon icon={Cancel01Icon} size={15} />
+                </Button>
+              {/snippet}
+            </Hint>
           {:else}
-            <Button
-              size="icon-sm"
-              class="shrink-0"
-              aria-label={downloading ? "Downloading model" : "Download model"}
-              title={downloading
-                ? "Downloading..."
-                : `Download (${formatBytes(selectedModel.sizeBytes)})`}
-              disabled={downloading || deleting || Boolean(activeJobId)}
-              onclick={() => handleDownloadModel(selectedModelId)}
-            >
-              <HugeiconsIcon icon={Download01Icon} size={15} />
-            </Button>
+            <Hint text={`Download (${formatBytes(selectedModel.sizeBytes)})`}>
+              {#snippet children(props)}
+                <Button
+                  {...props}
+                  size="icon-sm"
+                  class="shrink-0"
+                  aria-label="Download model"
+                  disabled={settingUp || deleting || batch.busy}
+                  onclick={() => handleDownloadModel(selectedModelId)}
+                >
+                  <HugeiconsIcon icon={Download01Icon} size={15} />
+                </Button>
+              {/snippet}
+            </Hint>
           {/if}
         </div>
       </div>
@@ -717,10 +751,14 @@
             <Select.Root
               type="single"
               bind:value={selectedDevice}
-              disabled={downloading || Boolean(activeJobId)}
+              disabled={!binaryReady || settingUp || batch.busy}
             >
               <Select.Trigger class="w-full text-xs">
-                {selectedDeviceOption?.label ?? "Auto"}
+                {selectedModel.installed && !binaryReady
+                  ? "Runtime not installed"
+                  : !binaryReady
+                    ? "Model not downloaded"
+                    : (selectedDeviceOption?.label ?? "Auto")}
               </Select.Trigger>
               <Select.Content>
                 {#each deviceOptions as opt (opt.id)}
@@ -739,7 +777,7 @@
         </div>
       {/if}
 
-      {#if downloading && setupProgress}
+      {#if settingUp && setupProgress}
         <div class="flex flex-col gap-1.5 pt-0.5">
           <div class="flex items-center justify-between text-xs">
             <span class="truncate font-medium">{setupProgress.message}</span>
@@ -747,14 +785,16 @@
               <span class="text-muted-foreground tabular-nums">{setupProgress.percent}%</span>
             {/if}
           </div>
-          {#if setupProgress.percent !== undefined}
-            <div class="bg-secondary h-1.5 w-full overflow-hidden rounded-full">
+          <div class="bg-secondary h-1.5 w-full overflow-hidden rounded-full">
+            {#if setupProgress.percent !== undefined}
               <div
                 class="bg-primary h-full transition-all duration-150"
                 style:width={`${setupProgress.percent}%`}
               ></div>
-            </div>
-          {/if}
+            {:else}
+              <div class="bg-primary h-full w-1/3 animate-pulse rounded-full"></div>
+            {/if}
+          </div>
         </div>
       {/if}
     </div>
@@ -764,13 +804,13 @@
     <button
       type="button"
       class="group border-border bg-card/50 hover:border-foreground/30 hover:bg-card disabled:hover:border-border disabled:hover:bg-card/50 flex cursor-pointer flex-col items-center justify-center gap-3 rounded-lg border border-dashed px-6 py-12 text-center transition-colors disabled:cursor-not-allowed disabled:opacity-50"
-      disabled={probing || !toolchainReady || downloading || deleting || isUpdating}
+      disabled={probing || !toolchainReady || settingUp || deleting || isUpdating}
       onclick={handlePickFiles}
     >
       <div
         class="border-border bg-background text-muted-foreground group-hover:text-foreground group-disabled:text-muted-foreground flex size-11 items-center justify-center rounded-full border transition-colors"
       >
-        <HugeiconsIcon icon={AudioWave01Icon} size={20} />
+        <HugeiconsIcon icon={KeyframesMultipleRemoveIcon} size={20} />
       </div>
       <div class="space-y-1">
         <p class="text-sm font-medium">
@@ -854,7 +894,7 @@
                     size="sm"
                     onclick={() => onHandoff("transcribe", [vPath], item.premiereProject)}
                   >
-                    <HugeiconsIcon icon={Mic01Icon} size={12} />
+                    <HugeiconsIcon icon={SpeachToTextIcon} size={12} />
                     Transcribe vocals
                   </Button>
                 {/if}
@@ -878,7 +918,7 @@
           {#snippet actions()}
             {#if item.status === "completed"}
               <HugeiconsIcon icon={CheckmarkCircle02Icon} size={15} class="text-emerald-500" />
-            {:else if !activeJobId}
+            {:else if !batch.busy}
               <Button
                 variant="ghost"
                 class="text-muted-foreground hover:text-foreground h-max w-max p-1"
@@ -892,12 +932,12 @@
         </Attachment>
       {/each}
 
-      {#if !activeJobId}
+      {#if !batch.busy}
         <div class="flex justify-end">
           <Button
             variant="ghost"
             class="text-muted-foreground hover:text-foreground mr-1 h-auto items-end gap-1 p-0 text-xs leading-none hover:bg-transparent dark:hover:bg-transparent"
-            disabled={probing || downloading || deleting || isUpdating}
+            disabled={probing || settingUp || deleting || isUpdating}
             onclick={handlePickFiles}
           >
             <HugeiconsIcon icon={Add01Icon} size={10} class="size-2.5" />
@@ -911,12 +951,12 @@
       <div class="flex flex-col gap-1.5 sm:col-span-2">
         <div class="flex items-center justify-between gap-2">
           <span class="text-muted-foreground text-xs font-medium">
-            Stems ({availableStems.length})
+            {isTwoStemModel ? "Stems" : `Stems (${availableStems.length})`}
           </span>
-          {#if availableStems.length > 2 && !allStemsSelected}
+          {#if !isTwoStemModel && availableStems.length > 2 && !allStemsSelected}
             <button
               type="button"
-              disabled={Boolean(activeJobId)}
+              disabled={batch.busy}
               class="text-muted-foreground hover:text-foreground cursor-pointer text-[11px] disabled:opacity-50"
               onclick={selectAllStems}
             >
@@ -924,26 +964,46 @@
             </button>
           {/if}
         </div>
-        <div class="flex flex-wrap items-center gap-1.5">
-          {#each availableStems as stem (stem)}
-            {const active = $derived(effectiveSelectedStems.includes(stem))}
-            <button
-              type="button"
-              disabled={Boolean(activeJobId)}
-              class="cursor-pointer rounded-md border px-2.5 py-1 text-xs font-medium transition-colors disabled:opacity-50 {active
-                ? 'border-primary bg-primary text-primary-foreground'
-                : 'border-border bg-card text-muted-foreground hover:text-foreground'}"
-              onclick={() => toggleStem(stem)}
-            >
-              {STEM_LABELS[stem] ?? stem}
-            </button>
-          {/each}
-        </div>
+        {#if isTwoStemModel}
+          <div class="flex flex-wrap items-center gap-1.5" role="radiogroup" aria-label="Stems">
+            {#each TWO_STEM_OPTIONS as option (option.mode)}
+              {const active = $derived(twoStemMode === option.mode)}
+              <button
+                type="button"
+                role="radio"
+                aria-checked={active}
+                disabled={batch.busy}
+                class="cursor-pointer rounded-md border px-2.5 py-1 text-xs font-medium transition-colors disabled:opacity-50 {active
+                  ? 'border-primary bg-primary text-primary-foreground'
+                  : 'border-border bg-card text-muted-foreground hover:text-foreground'}"
+                onclick={() => selectTwoStemMode(option.mode)}
+              >
+                {option.label}
+              </button>
+            {/each}
+          </div>
+        {:else}
+          <div class="flex flex-wrap items-center gap-1.5">
+            {#each availableStems as stem (stem)}
+              {const active = $derived(effectiveSelectedStems.includes(stem))}
+              <button
+                type="button"
+                disabled={batch.busy}
+                class="cursor-pointer rounded-md border px-2.5 py-1 text-xs font-medium transition-colors disabled:opacity-50 {active
+                  ? 'border-primary bg-primary text-primary-foreground'
+                  : 'border-border bg-card text-muted-foreground hover:text-foreground'}"
+                onclick={() => toggleStem(stem)}
+              >
+                {STEM_LABELS[stem] ?? stem}
+              </button>
+            {/each}
+          </div>
+        {/if}
       </div>
 
       <div class="flex flex-col gap-1.5 sm:col-span-2">
         <span class="text-muted-foreground text-xs font-medium">Audio Format</span>
-        <Select.Root type="single" bind:value={outputFormat} disabled={Boolean(activeJobId)}>
+        <Select.Root type="single" bind:value={outputFormat} disabled={batch.busy}>
           <Select.Trigger class="w-full text-xs">
             {AUDIO_FORMAT_LABELS[outputFormat]}
           </Select.Trigger>
@@ -958,7 +1018,7 @@
       {#if hasVideoInQueue}
         <div class="flex flex-col gap-1.5 sm:col-span-2">
           <span class="text-muted-foreground text-xs font-medium">Video Remux</span>
-          <Select.Root type="single" bind:value={remuxVideoMode} disabled={Boolean(activeJobId)}>
+          <Select.Root type="single" bind:value={remuxVideoMode} disabled={batch.busy}>
             <Select.Trigger class="w-full text-xs">
               {remuxVideoMode === "dual"
                 ? "Dual track (Vocals + Inst)"
@@ -983,8 +1043,15 @@
         <span class="text-muted-foreground text-xs font-medium">Output Folder</span>
         <div class="flex items-center gap-2">
           <Input
-            bind:value={() => outputDir ?? "", (v) => (outputDir = v.trim() || null)}
-            disabled={Boolean(activeJobId)}
+            bind:value={
+              () => outputDir ?? "",
+              (v) => {
+                const next = v.trim() || null;
+                outputDir = next;
+                outputDirIsCustom = Boolean(next);
+              }
+            }
+            disabled={batch.busy}
             placeholder="Same folder as source file"
             class="h-8 font-mono text-xs md:text-xs"
           />
@@ -992,7 +1059,7 @@
             variant="outline"
             size="icon"
             aria-label="Choose output folder"
-            disabled={Boolean(activeJobId)}
+            disabled={batch.busy}
             onclick={handlePickOutputFolder}
           >
             <HugeiconsIcon icon={Folder01Icon} size={14} />
@@ -1002,10 +1069,15 @@
     </section>
 
     <div class="flex items-center justify-end gap-2">
-      {#if activeJobId}
-        <Button variant="destructive" size="sm" disabled={cancelling} onclick={handleCancel}>
+      {#if batch.busy}
+        <Button
+          variant="destructive"
+          size="sm"
+          disabled={batch.starting || batch.cancelling}
+          onclick={handleCancel}
+        >
           <HugeiconsIcon icon={Cancel01Icon} size={14} />
-          {cancelling ? "Cancelling..." : "Cancel"}
+          {batch.cancelling ? "Cancelling..." : "Cancel"}
         </Button>
       {:else}
         <Button variant="ghost" size="icon" aria-label="Clear" onclick={handleReset}>
@@ -1013,10 +1085,16 @@
         </Button>
         <Button
           class="px-3.5"
-          disabled={!toolReady || probing || downloading || isUpdating}
+          disabled={!toolReady || probing || settingUp || deleting || isUpdating}
           onclick={handleStart}
         >
-          {repeatBatch ? "Separate again" : "Separate"}
+          {batch.action === "repeat"
+            ? "Separate again"
+            : batch.action === "retry"
+              ? "Retry failed"
+              : batch.action === "remaining"
+                ? "Run remaining"
+                : "Separate"}
         </Button>
       {/if}
     </div>
@@ -1040,102 +1118,22 @@
   {/if}
 </div>
 
-<Dialog.Root bind:open={modelInfoDialogOpen}>
-  <Dialog.Content class="flex w-[calc(100%-2rem)] max-w-md flex-col gap-0 p-0">
-    {#if selectedModel}
-      <Dialog.Header class="border-border gap-1.5 border-b p-4 pr-12">
-        <Dialog.Title class="truncate">{selectedModel.label}</Dialog.Title>
-        <Dialog.Description>{selectedModel.description}</Dialog.Description>
-      </Dialog.Header>
-
-      <ScrollArea class="min-h-0 flex-1" viewportClass="flex flex-col gap-4 p-4">
-        <div
-          class="border-border/70 bg-background/60 grid grid-cols-2 gap-x-4 gap-y-3 rounded-lg border p-3"
-        >
-          <div class="min-w-0">
-            <span
-              class="text-muted-foreground block text-[10px] font-medium tracking-wider uppercase"
-            >
-              Best for
-            </span>
-            <span class="text-foreground block text-xs font-medium">
-              {selectedModel.bestFor ?? "—"}
-            </span>
-          </div>
-          <div class="min-w-0">
-            <span
-              class="text-muted-foreground block text-[10px] font-medium tracking-wider uppercase"
-            >
-              Stems
-            </span>
-            <span class="text-foreground block text-xs font-medium tabular-nums">
-              {selectedModel.stemCount ?? 2} stems
-            </span>
-          </div>
-          <div class="col-span-2 min-w-0">
-            <span
-              class="text-muted-foreground block text-[10px] font-medium tracking-wider uppercase"
-            >
-              Stem output
-            </span>
-            <span class="text-foreground block text-xs font-medium">
-              {selectedModel.stemsLabel ?? "Vocals, Instrumental"}
-            </span>
-          </div>
-          <div class="min-w-0">
-            <span
-              class="text-muted-foreground block text-[10px] font-medium tracking-wider uppercase"
-            >
-              Sample rate
-            </span>
-            <span class="text-foreground block text-xs font-medium tabular-nums">
-              {selectedModel.sampleRateLabel ?? "44.1 kHz stereo"}
-            </span>
-          </div>
-          <div class="min-w-0">
-            <span
-              class="text-muted-foreground block text-[10px] font-medium tracking-wider uppercase"
-            >
-              Size
-            </span>
-            <span class="text-foreground block text-xs font-medium tabular-nums">
-              {formatBytes(selectedModel.sizeBytes)}
-            </span>
-          </div>
-          <div class="col-span-2 min-w-0">
-            <span
-              class="text-muted-foreground block text-[10px] font-medium tracking-wider uppercase"
-            >
-              File
-            </span>
-            <span
-              class="text-foreground block truncate font-mono text-[11px]"
-              title={selectedModel.fileName}
-            >
-              {selectedModel.fileName}
-            </span>
-          </div>
-        </div>
-      </ScrollArea>
-
-      {#if !selectedModel.installed}
-        <Dialog.Footer class="border-border border-t px-4 py-3">
-          <Button
-            class="w-full"
-            disabled={downloading || Boolean(activeJobId)}
-            onclick={() => handleDownloadModel(selectedModelId)}
-          >
-            <HugeiconsIcon icon={Download01Icon} size={14} />
-            {downloading ? "Downloading..." : `Download (${formatBytes(selectedModel.sizeBytes)})`}
-          </Button>
-        </Dialog.Footer>
-      {/if}
-    {/if}
-  </Dialog.Content>
-</Dialog.Root>
-
-<Dialog.Root bind:open={deleteConfirmDialogOpen}>
-  <Dialog.Content class="w-[calc(100%-2rem)] max-w-sm">
+<Dialog.Root
+  open={deleteConfirmDialogOpen}
+  onOpenChange={(open) => {
+    if (!deleting) deleteConfirmDialogOpen = open;
+  }}
+>
+  <Dialog.Content
+    class="w-[calc(100%-2rem)] max-w-sm"
+    showCloseButton={!deleting}
+    onEscapeKeydown={(e) => {
+      if (deleting) e.preventDefault();
+    }}
+    onInteractOutside={(e) => {
+      if (deleting) e.preventDefault();
+    }}
+  >
     {#if selectedModel}
       <Dialog.Header>
         <Dialog.Title>Delete model?</Dialog.Title>

@@ -1,11 +1,17 @@
 import type {
   AppUpdateState,
+  AudioCleanupStatus,
+  BatchCleanupOptions,
+  BatchCleanupResult,
   BatchConvertOptions,
   BatchConvertResult,
   BatchSeparateOptions,
   BatchSeparateResult,
   BatchTranscribeOptions,
   BatchTranscribeResult,
+  CleanupModelId,
+  CleanupProgress,
+  CleanupResult,
   ConvertProgress,
   ConvertResult,
   InstallProgress,
@@ -14,6 +20,7 @@ import type {
   SeparateProgress,
   SeparateResult,
   SeparationModelId,
+  StorageStatus,
   ToolchainStatus,
   ToolId,
   TranscribeProgress,
@@ -22,8 +29,11 @@ import type {
   VocalSeparatorStatus,
   WhisperModelId,
 } from "./types.js";
+import type { Workflow, WorkflowRun, WorkflowStart } from "./workflow.js";
 
 export type * from "./types.js";
+export * from "./workflow.js";
+export * from "./workflow-readiness.js";
 
 export interface PremiereProject {
   id: string;
@@ -31,6 +41,10 @@ export interface PremiereProject {
 }
 
 export type PremiereDestination = "root" | "current-bin";
+
+export type DownloadTarget = "whisper" | "aligner" | "separation" | "cleanup";
+
+export const DOWNLOAD_CANCELLED_MESSAGE = "Download cancelled";
 
 export interface PremiereReleaseInfo {
   version: string | null;
@@ -41,6 +55,8 @@ export interface PremiereReleaseInfo {
 export interface PremiereStatus {
   pluginVersion?: string;
   supportsTimeline?: boolean;
+  supportsWorkflows?: boolean;
+  sequence?: { id: string; name: string } | null;
   enabled: boolean;
   paired: boolean;
   connected: boolean;
@@ -50,17 +66,24 @@ export interface PremiereStatus {
 
 export interface PremiereHandoff {
   id: string;
-  tool: ToolId;
+  tool: Exclude<ToolId, "workflows">;
   project: PremiereProject;
   filePaths: string[];
 }
 
 export type PremiereOutput =
   | Pick<ConvertResult, "outputPath">
+  | Pick<CleanupResult, "outputPath">
   | Pick<SeparateResult, "stemPaths" | "vocalsPath" | "instrumentalPath" | "remuxedVideoPath">
   | Pick<TranscribeResult, "outputPaths" | "segments">;
 
 export interface PostkitRequestMap {
+  getWorkflows: { params: undefined; response: { workflows: Workflow[]; run: WorkflowRun | null } };
+  saveWorkflow: { params: Workflow; response: Workflow[] };
+  deleteWorkflow: { params: { id: string }; response: Workflow[] };
+  startWorkflow: { params: WorkflowStart; response: void };
+  cancelWorkflow: { params: { id: string }; response: void };
+  pickWavPreset: { params: undefined; response: string | null };
   getPremiereStatus: { params: undefined; response: PremiereStatus };
   setPremiereEnabled: { params: { enabled: boolean }; response: PremiereStatus };
   checkPremiereRelease: { params: { force: boolean }; response: PremiereReleaseInfo };
@@ -97,10 +120,6 @@ export interface PostkitRequestMap {
       | { readonly cancelled: true }
       | { readonly cancelled: false; readonly status: ToolchainStatus; readonly error?: string };
   };
-  pickInputFiles: {
-    params: undefined;
-    response: ProbeFileResult[];
-  };
   pickMediaFiles: {
     params: undefined;
     response: ProbeFileResult[];
@@ -112,10 +131,6 @@ export interface PostkitRequestMap {
   readTranscriptFile: {
     params: { filePath: string };
     response: ParsedTranscriptFile;
-  };
-  probeFiles: {
-    params: { filePaths: string[] };
-    response: ProbeFileResult[];
   };
   probeMediaFiles: {
     params: { filePaths: string[] };
@@ -201,6 +216,38 @@ export interface PostkitRequestMap {
     params: { jobId: string };
     response: { cancelled: boolean };
   };
+  getAudioCleanupStatus: {
+    params: undefined;
+    response: AudioCleanupStatus;
+  };
+  ensureCrispAsrBinary: {
+    params: undefined;
+    response: AudioCleanupStatus;
+  };
+  downloadCleanupModel: {
+    params: { modelId: CleanupModelId };
+    response: AudioCleanupStatus;
+  };
+  deleteCleanupModel: {
+    params: { modelId: CleanupModelId };
+    response: AudioCleanupStatus;
+  };
+  cancelDownload: {
+    params: { target: DownloadTarget };
+    response: { cancelled: boolean };
+  };
+  uninstallCrispAsrBinary: {
+    params: undefined;
+    response: AudioCleanupStatus;
+  };
+  startBatchCleanup: {
+    params: BatchCleanupOptions;
+    response: { jobId: string };
+  };
+  cancelCleanup: {
+    params: { jobId: string };
+    response: { cancelled: boolean };
+  };
   revealFile: {
     params: { filePath: string };
     response: void;
@@ -213,9 +260,13 @@ export interface PostkitRequestMap {
     params: undefined;
     response: AppUpdateState;
   };
-  checkForUpdate: {
+  getStorageStatus: {
     params: undefined;
-    response: AppUpdateState;
+    response: StorageStatus;
+  };
+  deleteStoredModel: {
+    params: { filePath: string };
+    response: StorageStatus;
   };
   downloadAndInstallUpdate: {
     params: undefined;
@@ -228,30 +279,36 @@ export type PostkitRequestParams<K extends PostkitRequestName> = PostkitRequestM
 export type PostkitResponse<K extends PostkitRequestName> = PostkitRequestMap[K]["response"];
 
 export interface PostkitEventMap {
+  workflowRun: WorkflowRun;
   premiereStatus: PremiereStatus;
   premiereHandoff: PremiereHandoff;
   toolchainProgress: InstallProgress;
   whisperSetupProgress: InstallProgress;
   separationSetupProgress: InstallProgress;
+  cleanupSetupProgress: InstallProgress;
   appUpdateState: AppUpdateState;
   batchItemStart: { jobId: string; itemId: string };
   batchItemProgress: ConvertProgress & { jobId: string; itemId: string };
   batchItemComplete: ConvertResult & { jobId: string; itemId: string };
   batchItemError: { jobId: string; itemId: string; message: string };
   batchComplete: BatchConvertResult & { jobId: string };
-  batchCancelled: { jobId: string; message: string };
+  /** All four tools share this event. An absent error means the user cancelled. */
+  batchStopped: { jobId: string; error?: string };
   transcribeItemStart: { jobId: string; itemId: string };
   transcribeItemProgress: TranscribeProgress & { jobId: string; itemId: string };
   transcribeItemComplete: TranscribeResult & { jobId: string; itemId: string };
   transcribeItemError: { jobId: string; itemId: string; message: string };
   transcribeBatchComplete: BatchTranscribeResult & { jobId: string };
-  transcribeBatchCancelled: { jobId: string; message: string };
   separateItemStart: { jobId: string; itemId: string };
   separateItemProgress: SeparateProgress & { jobId: string; itemId: string };
   separateItemComplete: SeparateResult & { jobId: string; itemId: string };
   separateItemError: { jobId: string; itemId: string; message: string };
   separateBatchComplete: BatchSeparateResult & { jobId: string };
-  separateBatchCancelled: { jobId: string; message: string };
+  cleanupItemStart: { jobId: string; itemId: string };
+  cleanupItemProgress: CleanupProgress & { jobId: string; itemId: string };
+  cleanupItemComplete: CleanupResult & { jobId: string; itemId: string };
+  cleanupItemError: { jobId: string; itemId: string; message: string };
+  cleanupBatchComplete: BatchCleanupResult & { jobId: string };
 }
 
 export type PostkitEventName = keyof PostkitEventMap;

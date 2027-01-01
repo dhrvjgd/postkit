@@ -3,6 +3,7 @@
   import { HugeiconsIcon } from "@hugeicons/svelte";
   import type { InstallProgress, ToolchainStatus } from "@postkit/media/rpc";
 
+  import Hint from "#lib/components/Hint.svelte";
   import { Button } from "#lib/components/ui/button/index.js";
   import {
     Dialog,
@@ -48,7 +49,7 @@
 
 {#if dismissed}
   <div
-    class="bg-background flex min-h-screen flex-col items-center justify-center gap-3 p-6 text-center"
+    class="bg-background fixed inset-0 z-50 flex min-h-screen flex-col items-center justify-center gap-3 p-6 text-center"
   >
     <p class="text-foreground text-sm font-medium">Setup required</p>
     <p class="text-muted-foreground max-w-sm text-xs leading-relaxed">
@@ -131,12 +132,16 @@
               </div>
             </div>
           {:else if ready && toolchain.ffmpegPath}
-            <p
-              class="text-muted-foreground border-border/70 mt-3 truncate border-t pt-2.5 font-mono text-xs"
-              title={toolchain.ffmpegPath}
-            >
-              {toolchain.ffmpegPath}
-            </p>
+            <Hint text={toolchain.ffmpegPath} contentClass="break-all" stripTriggerAttrs>
+              {#snippet children(props)}
+                <p
+                  {...props}
+                  class="text-muted-foreground border-border/70 mt-3 truncate border-t pt-2.5 font-mono text-xs"
+                >
+                  {toolchain.ffmpegPath}
+                </p>
+              {/snippet}
+            </Hint>
           {/if}
 
           {#if error}

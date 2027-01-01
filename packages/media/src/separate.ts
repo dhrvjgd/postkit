@@ -648,8 +648,8 @@ export const uninstallBsRoformerBinary = (): Effect.Effect<VocalSeparatorStatus,
       return yield* new ConversionError({
         message:
           installedCount === 1
-            ? "Delete the downloaded Stem Separator model first before uninstalling BSRoformer.cpp."
-            : `Delete the ${installedCount} downloaded Stem Separator models first before uninstalling BSRoformer.cpp.`,
+            ? "Delete the Stem Separator model before deleting BSRoformer.cpp."
+            : `Delete the ${installedCount} Stem Separator models before deleting BSRoformer.cpp.`,
       });
     }
 
@@ -658,7 +658,7 @@ export const uninstallBsRoformerBinary = (): Effect.Effect<VocalSeparatorStatus,
       try: () => rm(runtimeDir, { recursive: true, force: true }),
       catch: (cause) =>
         new ConversionError({
-          message: cause instanceof Error ? cause.message : "Failed uninstalling BSRoformer.cpp",
+          message: cause instanceof Error ? cause.message : "Could not delete BSRoformer.cpp.",
           cause,
         }),
     });

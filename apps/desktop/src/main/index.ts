@@ -13,6 +13,7 @@ import {
   type BatchSeparateOptions,
   type BatchTranscribeOptions,
   type BatchTranscribeResult,
+  cleanupAbandonedOutputs,
   cleanupBatchMedia,
   cleanupLegacyManagedBinDir,
   type CleanupModelId,
@@ -1116,6 +1117,13 @@ if (!hasSingleInstanceLock) {
 
   void app.whenReady().then(async () => {
     electronApp.setAppUserModelId("com.postkit.app");
+    // Utility processes inherit the same absolute path as the main process.
+    process.env["POSTKIT_RENAME_DIR"] = app.isPackaged
+      ? join(process.resourcesPath, "bin")
+      : resolve(app.getAppPath(), "../../packages/media/out/rename/bin");
+    const pendingOutputs = join(app.getPath("userData"), "pending-outputs");
+    process.env["POSTKIT_PENDING_OUTPUTS"] = pendingOutputs;
+    void cleanupAbandonedOutputs(pendingOutputs);
     configureBundledFuseAlignPath();
 
     if (!is.dev) {

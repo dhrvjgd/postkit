@@ -3,12 +3,13 @@ import { chmodSync, readFileSync, renameSync, rmSync, writeFileSync } from "node
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 
-import type {
-  PostkitRequestParams,
-  PremiereDestination,
-  PremiereHandoff,
-  PremiereProject,
-  PremiereStatus,
+import {
+  type PostkitRequestParams,
+  PREMIERE_SELECTION_UPDATE,
+  type PremiereDestination,
+  type PremiereHandoff,
+  type PremiereProject,
+  type PremiereStatus,
 } from "@postkit/media/rpc";
 
 import { checkMediaFile, premiereFiles } from "./premiere-output.js";
@@ -323,7 +324,7 @@ export class PremiereBridge {
       // Older panels silently ignore extra fields. Never let one acknowledge a timeline edit.
       if ("kind" in entry.request) {
         if (entry.request.scope === "selected" && !supportsSelectionFingerprint) {
-          entry.finish("Update the Premiere panel before exporting selected clips.");
+          entry.finish(PREMIERE_SELECTION_UPDATE);
           continue;
         }
         if (!supportsWorkflows || sequence?.id !== entry.request.sequenceId) {
@@ -381,11 +382,9 @@ export class PremiereBridge {
     ) {
       throw new Error("Connect the updated Premiere panel and open the original sequence.");
     }
-    if (
-      request.scope === "selected" &&
-      (!this.supportsSelectionFingerprint || !request.selectionFingerprint)
-    ) {
-      throw new Error("Update the Premiere panel and select audio clips before exporting.");
+    if (request.scope === "selected") {
+      if (!this.supportsSelectionFingerprint) throw new Error(PREMIERE_SELECTION_UPDATE);
+      if (!request.selectionFingerprint) throw new Error("Select audio clips before exporting.");
     }
     signal.throwIfAborted();
     return this.queue({ ...request, id: randomUUID(), kind: "export" }, signal);

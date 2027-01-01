@@ -1004,8 +1004,8 @@ export const uninstallWhisperBinary = (): Effect.Effect<TranscribeStatus, Conver
       return yield* new ConversionError({
         message:
           installedCount === 1
-            ? "Delete the downloaded Whisper model first before uninstalling whisper.cpp."
-            : `Delete the ${installedCount} downloaded Whisper models first before uninstalling whisper.cpp.`,
+            ? "Delete the Whisper model before deleting whisper.cpp."
+            : `Delete the ${installedCount} Whisper models before deleting whisper.cpp.`,
       });
     }
 
@@ -1014,7 +1014,7 @@ export const uninstallWhisperBinary = (): Effect.Effect<TranscribeStatus, Conver
       try: () => rm(runtimeDir, { recursive: true, force: true }),
       catch: (cause) =>
         new ConversionError({
-          message: cause instanceof Error ? cause.message : "Failed uninstalling whisper.cpp",
+          message: cause instanceof Error ? cause.message : "Could not delete whisper.cpp.",
           cause,
         }),
     });

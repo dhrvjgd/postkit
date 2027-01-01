@@ -16,7 +16,7 @@ const report = {
   project,
   sequence,
   supportsWorkflows: true,
-  pluginVersion: "1.2.0",
+  pluginVersion: "1.2.1",
   supportsSelectionFingerprint: true,
   selectionFingerprint: "selection-A",
 };
@@ -509,17 +509,25 @@ test("a failed status subscriber cannot block workflow startup or completion", a
   expect(throwingWorkflows.state.run?.phase).toBe("completed");
 });
 
-test("a selected workflow is rejected when an older panel might ignore its selection snapshot", async () => {
+test("panel 1.2.0 gets the required upgrade for selected clips but can still run a full mix", async () => {
   const selected = {
     ...recipe,
     steps: [{ type: "combine", mode: "append", premiereScope: "selected" }],
   } as Workflow;
   workflows.save(selected);
-  await post("poll", { ...report, supportsSelectionFingerprint: false });
+  const legacy = { project, sequence, supportsWorkflows: true, pluginVersion: "1.2.0" };
+  await post("poll", legacy);
+  expect((await post("workflow", start)).error).toContain("v1.2.1");
   expect(() => workflows.startSaved(selected.id, project.id, sequence.id, "selection-A")).toThrow(
     "Update the Premiere panel",
   );
   expect(workflows.busy).toBe(false);
+
+  workflows.save(recipe);
+  const done = completed();
+  expect((await post("workflow", start)).ok).toBe(true);
+  workflows.cancel();
+  expect((await done).phase).toBe("cancelled");
 });
 
 test("a delivered clone cleanup warning survives cancellation", async () => {

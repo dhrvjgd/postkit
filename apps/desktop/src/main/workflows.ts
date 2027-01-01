@@ -8,6 +8,7 @@ import {
   getAudioCleanupStatus,
   getTranscribeStatus,
   getVocalSeparatorStatus,
+  PREMIERE_SELECTION_UPDATE,
   publishOutput,
   type renderWorkflow,
   type Workflow,
@@ -234,8 +235,7 @@ export class Workflows {
         throw new Error("Open the original sequence and connect the updated PostKit panel.");
       }
       if (timelineExportScope(workflow) === "selected") {
-        if (!status.supportsSelectionFingerprint)
-          throw new Error("Update the Premiere panel before exporting selected clips.");
+        if (!status.supportsSelectionFingerprint) throw new Error(PREMIERE_SELECTION_UPDATE);
         if (!input.selectionFingerprint)
           throw new Error(
             "Select audio clips and wait for the updated PostKit panel to report the selection.",

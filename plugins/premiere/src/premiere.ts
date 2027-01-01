@@ -9,6 +9,8 @@ import type {
   Sequence,
   TickTime,
 } from "@adobe/premierepro";
+import { sha256 } from "@noble/hashes/sha2.js";
+import { bytesToHex } from "@noble/hashes/utils.js";
 
 // Premiere supplies paths to source media. PostKit probes the actual streams on enqueue.
 const audio =
@@ -370,44 +372,55 @@ interface SelectedAudioClip {
   trackIndex: number;
   start: TickTime;
   end: TickTime;
-  sourceId?: string;
-  sourceIn?: TickTime;
-  sourceOut?: TickTime;
+  sourceId: string;
+  sourceIn: TickTime;
+  sourceOut: TickTime;
+}
+
+async function audioClipSource(item: AudioClipTrackItem) {
+  const [source, sourceIn, sourceOut] = await Promise.all([
+    item.getProjectItem(),
+    item.getInPoint(),
+    item.getOutPoint(),
+  ]);
+  const sourceId = source?.getId()?.toString();
+  if (!sourceId || !sourceIn || !sourceOut)
+    throw new Error("Premiere could not verify the source of a selected audio clip.");
+  return { sourceId, sourceIn, sourceOut };
 }
 
 async function selectedAudioClip(
   item: AudioClipTrackItem,
   trackIndex: number,
 ): Promise<SelectedAudioClip> {
-  const [start, end, source, sourceIn, sourceOut] = await Promise.all([
+  const [start, end, source] = await Promise.all([
     item.getStartTime(),
     item.getEndTime(),
-    item.getProjectItem?.().catch(() => null),
-    item.getInPoint?.().catch(() => undefined),
-    item.getOutPoint?.().catch(() => undefined),
+    audioClipSource(item),
   ]);
-  return { trackIndex, start, end, sourceId: source?.getId()?.toString(), sourceIn, sourceOut };
+  return { trackIndex, start, end, ...source };
 }
 
-// Include both sequence and source ranges; replacing a take at the same time must
-// invalidate the snapshot too. Sorting makes selection enumeration order irrelevant.
+function audioClipKey(clip: SelectedAudioClip): string {
+  const time = (value: TickTime) => value.ticks || value.seconds;
+  return JSON.stringify([
+    clip.trackIndex,
+    time(clip.start),
+    time(clip.end),
+    clip.sourceId,
+    time(clip.sourceIn),
+    time(clip.sourceOut),
+  ]);
+}
+
+// Only the digest crosses the bridge, even for a whole edit selected at once.
 export function audioSelectionFingerprint(clips: readonly SelectedAudioClip[]): string | undefined {
   if (!clips.length) return undefined;
-  const time = (value?: TickTime) => value?.ticks || value?.seconds;
-  return JSON.stringify(
-    clips
-      .map((clip) =>
-        JSON.stringify([
-          clip.trackIndex,
-          time(clip.start),
-          time(clip.end),
-          clip.sourceId,
-          time(clip.sourceIn),
-          time(clip.sourceOut),
-        ]),
-      )
-      .sort(),
-  );
+  const snapshot = clips.map(audioClipKey).sort().join("\n");
+  // Hash the JS code units directly so UXP doesn't need a browser TextEncoder.
+  const units = new Uint16Array(snapshot.length);
+  for (let i = 0; i < units.length; i++) units[i] = snapshot.charCodeAt(i);
+  return bytesToHex(sha256(new Uint8Array(units.buffer)));
 }
 
 export async function getSelectedAudioClips(
@@ -478,7 +491,7 @@ async function exportSelectedAudio(
   if (!totalSelected) throw new Error("Select audio clips on the timeline first.");
   if (!audible.length) throw new Error("Unmute and enable at least one selected audio clip.");
   if (!selectionFingerprint)
-    throw new Error("Update the PostKit desktop app before exporting selected audio.");
+    throw new Error("Update the PostKit desktop app to v0.4.1 or later to export selected clips.");
   if (audioSelectionFingerprint(audible) !== selectionFingerprint) {
     throw new Error("The selected audio changed. Review the timeline and run again.");
   }
@@ -532,7 +545,7 @@ async function exportSelectedAudio(
   try {
     const trackCount = await clone.getAudioTrackCount();
     const toDisable: AudioClipTrackItem[] = [];
-    let matched = 0;
+    const matched: SelectedAudioClip[] = [];
     for (let t = 0; t < trackCount; t++) {
       const track = await clone.getAudioTrack(t);
       const selectedOnTrack = selected.get(t);
@@ -548,11 +561,13 @@ async function exportSelectedAudio(
         if (await item.isDisabled()) continue;
         const start = await item.getStartTime();
         const end = await item.getEndTime();
-        if (selectedOnTrack.delete(spanKey(start, end))) matched++;
-        else toDisable.push(item);
+        if (selectedOnTrack.delete(spanKey(start, end))) {
+          matched.push({ trackIndex: t, start, end, ...(await audioClipSource(item)) });
+        } else toDisable.push(item);
       }
     }
-    if (matched !== audible.length) {
+    // A replacement take or slip edit can keep exactly the same timeline span.
+    if (audioSelectionFingerprint(matched) !== selectionFingerprint) {
       throw new Error("The selected audio changed. Check the timeline and run again.");
     }
     if (toDisable.length) {

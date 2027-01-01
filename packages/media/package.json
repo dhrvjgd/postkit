@@ -8,8 +8,9 @@
     "./rpc": "./src/rpc.ts"
   },
   "scripts": {
+    "build:rename": "cmake -S native -B out/rename -DCMAKE_BUILD_TYPE=Release && cmake --build out/rename --config Release",
     "check-types": "bun check --noEmit -p tsconfig.json",
-    "test": "bun test src/",
+    "test": "bun run build:rename && bun test src/",
     "ffmpeg:install": "bun run src/install-cli.ts"
   },
   "dependencies": {

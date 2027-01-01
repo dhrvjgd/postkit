@@ -45,6 +45,8 @@ export type PremiereDestination = "root" | "current-bin";
 export type DownloadTarget = "whisper" | "aligner" | "separation" | "cleanup";
 
 export const DOWNLOAD_CANCELLED_MESSAGE = "Download cancelled";
+export const PREMIERE_SELECTION_UPDATE =
+  "Update the Premiere panel to v1.2.1 or later to export selected clips.";
 
 export interface PremiereReleaseInfo {
   version: string | null;

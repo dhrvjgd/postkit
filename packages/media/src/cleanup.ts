@@ -640,14 +640,14 @@ export const uninstallCrispAsrBinary = (): Effect.Effect<AudioCleanupStatus, Con
     );
     if (sidonInstalled) {
       return yield* new ConversionError({
-        message: "Delete the downloaded Sidon v0.1 q8_0 model first before uninstalling CrispASR.",
+        message: "Delete the Sidon v0.1 q8_0 model before deleting CrispASR.",
       });
     }
     yield* Effect.tryPromise({
       try: () => rm(resolveCrispAsrRuntimeDir(), { recursive: true, force: true }),
       catch: (cause) =>
         new ConversionError({
-          message: cause instanceof Error ? cause.message : "Failed uninstalling CrispASR",
+          message: cause instanceof Error ? cause.message : "Could not delete CrispASR.",
           cause,
         }),
     });

@@ -835,6 +835,9 @@ function makeTrackItem(start: number, end: number, selected: boolean, disabled =
     isDisabled: async () => itemDisabled,
     getStartTime: async () => ({ seconds: start }),
     getEndTime: async () => ({ seconds: end }),
+    getProjectItem: async () => ({ getId: () => "same-media" }),
+    getInPoint: async () => ({ seconds: 0 }),
+    getOutPoint: async () => ({ seconds: end - start }),
     createSetDisabledAction: mock((value: boolean) => () => {
       itemDisabled = value;
     }),
@@ -1066,6 +1069,42 @@ test("selected-layer export stops if a selected clip is missing from the tempora
   expect(active.deleteSequence).toHaveBeenCalledTimes(1);
 });
 
+for (const change of ["take", "source range"]) {
+  test(`selected export rejects a different ${change} at the same time in the clone`, async () => {
+    const { ppro, active, tracks, cloneA1Items, encoder } = selectedExportHost(true, false);
+    const source = (id: string, offset: number) => ({
+      getProjectItem: async () => ({ getId: () => id }),
+      getInPoint: async () => ({ seconds: offset }),
+      getOutPoint: async () => ({ seconds: offset + 4 }),
+    });
+    Object.assign(tracks[0]!.getTrackItems()[0]!, source("original", 1));
+    Object.assign(
+      cloneA1Items[0]!,
+      change === "take" ? source("alternate", 1) : source("original", 2),
+    );
+    await expect(
+      premiere.exportTimelineAudio(ppro, await selectedRequest(ppro), () => true),
+    ).rejects.toThrow("selected audio changed");
+    expect(encoder.exportSequence).not.toHaveBeenCalled();
+    expect(active.deleteSequence).toHaveBeenCalledTimes(1);
+  });
+}
+
+test("an unreadable source cannot be mistaken for a verified matching take", async () => {
+  const { ppro, tracks, cloneA1Items, encoder } = selectedExportHost(true, false);
+  const unreadable = async () => {
+    throw new Error("Premiere could not read the project item.");
+  };
+  tracks[0]!.getTrackItems()[0]!.getProjectItem = unreadable;
+  cloneA1Items[0]!.getProjectItem = unreadable;
+  await expect(
+    selectedRequest(ppro).then((request) =>
+      premiere.exportTimelineAudio(ppro, request, () => true),
+    ),
+  ).rejects.toThrow();
+  expect(encoder.exportSequence).not.toHaveBeenCalled();
+});
+
 test("selected-layer export keeps the sequence the editor switched to during export", async () => {
   const { ppro, active, encoder } = selectedExportHost();
   encoder.exportSequence.mockImplementation(async () => {
@@ -1177,6 +1216,35 @@ const selectionWorkflow = () => ({
     busy: false,
     message: "",
   },
+});
+
+test("large selections fit the bridge limit on both poll and workflow start", async () => {
+  const { ppro, tracks } = selectedExportHost();
+  const time = (seconds: number) => ({ seconds, ticks: String(seconds * 254016000000) });
+  const items = Array.from({ length: 2500 }, (_, i) => ({
+    ...makeTrackItem(i, i + 1, true),
+    getStartTime: async () => time(i),
+    getEndTime: async () => time(i + 1),
+    getProjectItem: async () => ({ getId: () => String(2000 + i) }),
+    getInPoint: async () => time(2 * i),
+    getOutPoint: async () => time(2 * i + 1),
+  }));
+  tracks[0]!.getTrackItems = () => items;
+  const { controls, requests, timers, hooks } = await panel(ppro, selectionWorkflow);
+  await flush();
+  await nextPoll(timers);
+  const poll = requests.at(-1).body;
+  expect(poll.supportsSelectionFingerprint).toBe(true);
+  expect(poll.selectionFingerprint).toBeTruthy();
+  expect(Buffer.byteLength(JSON.stringify(poll))).toBeLessThan(256 * 1024);
+
+  items.reverse();
+  await controls.recipes.children[0].click();
+  const start = requests.at(-1);
+  expect(start.url).toEndWith("/workflow");
+  expect(start.body.selectionFingerprint).toBe(poll.selectionFingerprint);
+  expect(Buffer.byteLength(JSON.stringify(start.body))).toBeLessThan(256 * 1024);
+  hooks.hide();
 });
 
 for (const change of ["sequence", "project"]) {

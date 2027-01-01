@@ -22,15 +22,12 @@ jobs:
           - label: Linux x64
             os: ubuntu-latest
             fusealign-dir: linux-x64
-            tolerate-media-tests: false
           - label: Linux arm64
             os: ubuntu-24.04-arm
             fusealign-dir: linux-arm64
-            tolerate-media-tests: false
           - label: macOS arm64
             os: macos-latest
             fusealign-dir: mac-arm64
-            tolerate-media-tests: true
 
     steps:
       - name: Checkout repository
@@ -86,9 +83,7 @@ jobs:
           bun run -F @postkit/desktop test
           bun run -F @postkit/premiere test
 
-      # macOS currently downloads Evermeet x86_64 FFmpeg, causing pre-existing VideoToolbox/zscale test failures.
       - name: Run media tests
-        continue-on-error: ${{ matrix.tolerate-media-tests }}
         run: bun run -F @postkit/media test
 
       - name: Cache FuseAlign CLI

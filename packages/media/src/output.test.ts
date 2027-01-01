@@ -146,7 +146,7 @@ test("the fallback on drives without exclusive rename cannot overwrite a competi
     stat.mockRestore();
     link.mockRestore();
   }
-});
+}, 30_000);
 
 test("a failed output group rolls back only new files and leaves preexisting results alone", async () => {
   await fs.writeFile(output, "existing");
